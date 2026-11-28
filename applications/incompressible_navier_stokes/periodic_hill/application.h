@@ -480,6 +480,15 @@ public:
                         "Setting this limit can terminate a simulation also when the given "
                         "end time was not yet reached.",
                         dealii::Patterns::Double(0.0));
+      prm.add_parameter("CFL",
+                        cfl,
+                        "Courant number of the adaptive time step selection.",
+                        dealii::Patterns::Double(0.0));
+      prm.add_parameter("MaxTimeSteps",
+                        max_time_steps,
+                        "Maximum number of time steps of this run (counted from the "
+                        "start or the restart).",
+                        dealii::Patterns::Integer(1));
       prm.add_parameter("GridDeformationType",
                         grid_deformation_type,
                         "Enum to describe the available types of the hill manifold, "
@@ -605,7 +614,8 @@ private:
       temporal_convergence_study ? TimeStepCalculation::UserSpecified : TimeStepCalculation::CFL;
     this->param.adaptive_time_stepping          = temporal_convergence_study ? false : true;
     this->param.max_velocity                    = bulk_velocity;
-    this->param.cfl                             = 0.35; // 0.375;
+    this->param.cfl                             = cfl;
+    this->param.max_number_of_time_steps        = max_time_steps;
     this->param.cfl_exponent_fe_degree_velocity = 1.5;
     this->param.time_step_size                  = 1.0e-4;
     this->param.order_time_integrator           = 3;
@@ -1595,6 +1605,9 @@ private:
   double       end_time = temporal_convergence_study ? 0.1 : end_time_multiples * flow_through_time;
 
   double wall_time_limit = std::numeric_limits<double>::max();
+
+  double       cfl                 = 0.35;
+  unsigned int max_time_steps      = std::numeric_limits<int>::max();
 
   // grid
   bool consider_box_distort = false; // distort the box grid before mapping
