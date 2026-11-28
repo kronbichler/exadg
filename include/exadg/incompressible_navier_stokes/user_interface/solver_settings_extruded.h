@@ -66,6 +66,16 @@ struct SolverSettingsExtruded
   // momentum step, 0 to disable
   unsigned int initial_guess_diagnostic_interval = 0;
 
+  // interval of time steps between diagnostics of the accuracy of the
+  // extrapolation of velocity and pressure (per-cell histograms of the
+  // difference between the extrapolated and the computed solution), 0 to
+  // disable
+  unsigned int extrapolation_diagnostic_interval = 0;
+
+  // number of diagnostic samples accumulated into one histogram before it is
+  // printed
+  unsigned int extrapolation_diagnostic_window = 100;
+
   // exchange the face data of the Raviart-Thomas operator via shared memory
   // within a node
   bool rt_shared_memory = true;
@@ -200,6 +210,14 @@ struct SolverSettingsExtruded
       prm.add_parameter("InitialGuessDiagnosticInterval",
                         initial_guess_diagnostic_interval,
                         "Time steps between diagnostics of the momentum initial guess, 0 = off");
+      prm.add_parameter("ExtrapolationDiagnosticInterval",
+                        extrapolation_diagnostic_interval,
+                        "Time steps between diagnostics of the extrapolation accuracy of "
+                        "velocity and pressure, 0 = off");
+      prm.add_parameter("ExtrapolationDiagnosticWindow",
+                        extrapolation_diagnostic_window,
+                        "Diagnostic samples per printed histogram of the extrapolation accuracy",
+                        dealii::Patterns::Integer(1));
       prm.add_parameter("RTSharedMemory",
                         rt_shared_memory,
                         "Exchange RT face data via shared memory within a node");
@@ -320,6 +338,8 @@ struct SolverSettingsExtruded
     line("Check fused momentum rhs:", str(check_fused_momentum_rhs));
     line("Momentum rhs norm interval:", str(momentum_rhs_norm_interval));
     line("Initial guess diagnostic interval:", str(initial_guess_diagnostic_interval));
+    line("Extrapolation diagnostic interval/window:",
+         str(extrapolation_diagnostic_interval) + " / " + str(extrapolation_diagnostic_window));
     line("RT shared memory:", str(rt_shared_memory));
     line("Chebyshev kind DG / FE:", chebyshev_kind_dg + " / " + chebyshev_kind_fe);
     line("Chebyshev degree DG (0 = default):", str(chebyshev_degree_dg));

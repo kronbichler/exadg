@@ -20,6 +20,8 @@
  */
 
 #include <algorithm>
+#include <cmath>
+#include <iomanip>
 #include <sstream>
 
 #include <deal.II/dofs/dof_renumbering.h>
@@ -31,6 +33,7 @@
 #include <exadg/incompressible_navier_stokes/time_integration/helper_functions.h>
 #include <exadg/incompressible_navier_stokes/time_integration/poisson_solver.h>
 #include <exadg/incompressible_navier_stokes/time_integration/time_int_bdf_consistent_splitting_extruded.h>
+#include <exadg/matrix_free/integrators.h>
 #include <exadg/incompressible_navier_stokes/user_interface/parameters.h>
 #include <exadg/solvers_and_preconditioners/preconditioners/chebyshev_scratch.h>
 #include <exadg/time_integration/restart.h>
@@ -272,6 +275,8 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::TimeIntBDFConsistentSplittin
 
   const SolverSettingsExtruded & settings = this->param.solver_settings_extruded;
   ig_diagnostic_interval                  = settings.initial_guess_diagnostic_interval;
+  extrap_diag_interval                    = settings.extrapolation_diagnostic_interval;
+  extrap_diag_window = std::max(1u, settings.extrapolation_diagnostic_window);
   fused_momentum_rhs                      = settings.fused_momentum_rhs;
   momentum_rhs_norm_interval              = std::max(1u, settings.momentum_rhs_norm_interval);
   check_fused_momentum_rhs                = settings.check_fused_momentum_rhs;
@@ -1794,6 +1799,9 @@ template<int dim, typename Number>
 void
 TimeIntBDFConsistentSplittingExtruded<dim, Number>::prepare_vectors_for_next_timestep()
 {
+  if(extrap_diag_interval > 0 && this->get_time_step_number() % extrap_diag_interval == 0)
+    extrapolation_diagnostic();
+
   swap_back_one_step(velocity);
   velocity[0].swap(solution_rt);
 
@@ -1816,6 +1824,298 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::prepare_vectors_for_next_tim
     std::swap(factors_time_step_mass[i], factors_time_step_mass[i - 1]);
 }
 
+
+
+
+// Logarithmic histogram bins of the extrapolation diagnostic: bin 0 collects
+// values below 10^extrap_diag_log_min, the last bin values above
+// 10^extrap_diag_log_max
+namespace
+{
+constexpr double       extrap_diag_log_min  = -8.;
+constexpr double       extrap_diag_log_max  = 2.;
+constexpr double       extrap_diag_log_step = 0.1;
+constexpr unsigned int extrap_diag_n_bins =
+  static_cast<unsigned int>((extrap_diag_log_max - extrap_diag_log_min) / extrap_diag_log_step +
+                            0.5) +
+  2;
+
+unsigned int
+extrap_diag_bin(double const value)
+{
+  if(!(value > 0.))
+    return 0;
+  double const log_value = std::log10(value);
+  if(log_value < extrap_diag_log_min)
+    return 0;
+  if(log_value >= extrap_diag_log_max)
+    return extrap_diag_n_bins - 1;
+  return 1 + static_cast<unsigned int>((log_value - extrap_diag_log_min) / extrap_diag_log_step);
+}
+
+// value below which the given fraction of the samples in the histogram lie,
+// interpolated at the upper bin boundary
+double
+extrap_diag_quantile(std::vector<unsigned long> const & histogram, double const fraction)
+{
+  unsigned long total = 0;
+  for(auto const c : histogram)
+    total += c;
+  if(total == 0)
+    return 0.;
+  unsigned long const target = static_cast<unsigned long>(std::ceil(fraction * total));
+  unsigned long       sum    = 0;
+  for(unsigned int b = 0; b < histogram.size(); ++b)
+  {
+    sum += histogram[b];
+    if(sum >= target)
+      return std::pow(10., extrap_diag_log_min + b * extrap_diag_log_step);
+  }
+  return std::pow(10., extrap_diag_log_max);
+}
+} // namespace
+
+
+
+template<int dim, typename Number>
+void
+TimeIntBDFConsistentSplittingExtruded<dim, Number>::extrapolation_diagnostic()
+{
+  dealii::Timer timer;
+
+  // At this point, velocity[0..order-1] holds u^n, u^{n-1}, ..., solution_rt
+  // holds u^{n+1}, pressure[0..order-1] holds p^n, ... in single precision and
+  // pressure_np holds p^{n+1}. The extrapolation uses the coefficients of the
+  // explicit convective term of this step.
+  unsigned int const order = this->extra.get_order();
+  if(order == 0)
+    return;
+
+  auto const &       mf     = pde_operator->get_matrix_free();
+  unsigned int const dof_u  = pde_operator->get_dof_index_velocity();
+  unsigned int const dof_p  = pde_operator->get_dof_index_pressure();
+  unsigned int const quad_u = pde_operator->get_quad_index_velocity_standard();
+  // the minimal dealii::MatrixFree object of the extruded operators only
+  // holds the velocity quadrature, which also integrates the pressure terms
+  unsigned int const quad_p = quad_u;
+
+  // vectors: 0: extrapolation error u (RT layout), 1: increment u (RT layout),
+  // 2-4: mf layout of error, increment, solution of u, 5-6: error and
+  // increment of p
+  if(extrap_diag_vectors.empty())
+  {
+    extrap_diag_vectors.resize(7);
+    extrap_diag_vectors[0].reinit(solution_rt);
+    extrap_diag_vectors[1].reinit(solution_rt);
+    for(unsigned int i = 2; i < 5; ++i)
+      mf.initialize_dof_vector(extrap_diag_vectors[i], dof_u);
+    for(unsigned int i = 5; i < 7; ++i)
+      mf.initialize_dof_vector(extrap_diag_vectors[i], dof_p);
+    extrap_diag_histograms.assign(4, std::vector<unsigned long>(extrap_diag_n_bins));
+    extrap_diag_first_step = this->get_time_step_number();
+  }
+  for(auto & v : extrap_diag_vectors)
+    v.zero_out_ghost_values();
+
+  {
+    VectorType & err = extrap_diag_vectors[0];
+    VectorType & inc = extrap_diag_vectors[1];
+    for(unsigned int i = 0; i < solution_rt.locally_owned_size(); ++i)
+    {
+      double extrapolated = 0.;
+      for(unsigned int j = 0; j < order; ++j)
+        extrapolated += this->extra.get_beta(j) * velocity[j].local_element(i);
+      err.local_element(i) = extrapolated - solution_rt.local_element(i);
+      inc.local_element(i) = solution_rt.local_element(i) - velocity[0].local_element(i);
+    }
+    op_rt->copy_this_to_mf_vector(err, extrap_diag_vectors[2]);
+    op_rt->copy_this_to_mf_vector(inc, extrap_diag_vectors[3]);
+    op_rt->copy_this_to_mf_vector(solution_rt, extrap_diag_vectors[4]);
+  }
+  {
+    VectorType & err = extrap_diag_vectors[5];
+    VectorType & inc = extrap_diag_vectors[6];
+    for(unsigned int i = 0; i < pressure_np.locally_owned_size(); ++i)
+    {
+      double extrapolated = 0.;
+      for(unsigned int j = 0; j < order; ++j)
+        extrapolated += this->extra.get_beta(j) * pressure[j].local_element(i);
+      err.local_element(i) = extrapolated - pressure_np.local_element(i);
+      inc.local_element(i) = pressure_np.local_element(i) - pressure[0].local_element(i);
+    }
+  }
+  for(unsigned int i = 2; i < 7; ++i)
+    extrap_diag_vectors[i].update_ghost_values();
+  pressure_np.update_ghost_values();
+
+  // per-cell integrals: 0: volume, 1: |e_u|^2, 2: |d_u|^2, 3: |u|^2,
+  // 4: e_p, 5: e_p^2, 6: d_p, 7: d_p^2, 8: p, 9: p^2, 10-12: x*volume
+  constexpr unsigned int                 n_entries = 13;
+  std::vector<std::array<double, n_entries>> cell_data;
+  cell_data.reserve(mf.n_cell_batches() * dealii::VectorizedArray<Number>::size());
+  {
+    CellIntegrator<dim, dim, Number> fe_u(mf, dof_u, quad_u);
+    CellIntegrator<dim, 1, Number>   fe_p(mf, dof_p, quad_p);
+    using VA = dealii::VectorizedArray<Number>;
+    for(unsigned int cell = 0; cell < mf.n_cell_batches(); ++cell)
+    {
+      std::array<VA, n_entries> sums = {};
+      fe_u.reinit(cell);
+      for(unsigned int v = 2; v < 5; ++v)
+      {
+        fe_u.read_dof_values(extrap_diag_vectors[v]);
+        fe_u.evaluate(dealii::EvaluationFlags::values);
+        for(unsigned int q = 0; q < fe_u.n_q_points; ++q)
+        {
+          VA const JxW = fe_u.JxW(q);
+          sums[v - 1] += fe_u.get_value(q).norm_square() * JxW;
+          if(v == 2)
+          {
+            sums[0] += JxW;
+            auto const x = fe_u.quadrature_point(q);
+            for(unsigned int d = 0; d < dim; ++d)
+              sums[10 + d] += x[d] * JxW;
+          }
+        }
+      }
+      fe_p.reinit(cell);
+      std::array<VectorType const *, 3> p_vectors = {
+        {&extrap_diag_vectors[5], &extrap_diag_vectors[6], &pressure_np}};
+      for(unsigned int v = 0; v < 3; ++v)
+      {
+        fe_p.read_dof_values(*p_vectors[v]);
+        fe_p.evaluate(dealii::EvaluationFlags::values);
+        for(unsigned int q = 0; q < fe_p.n_q_points; ++q)
+        {
+          VA const JxW = fe_p.JxW(q);
+          VA const val = fe_p.get_value(q);
+          sums[4 + 2 * v] += val * JxW;
+          sums[5 + 2 * v] += val * val * JxW;
+        }
+      }
+      for(unsigned int lane = 0; lane < mf.n_active_entries_per_cell_batch(cell); ++lane)
+      {
+        std::array<double, n_entries> data;
+        for(unsigned int e = 0; e < n_entries; ++e)
+          data[e] = sums[e][lane];
+        cell_data.push_back(data);
+      }
+    }
+  }
+  for(unsigned int i = 2; i < 7; ++i)
+    extrap_diag_vectors[i].zero_out_ghost_values();
+  pressure_np.zero_out_ghost_values();
+
+  MPI_Comm const        comm = solution_rt.get_mpi_communicator();
+  std::array<double, n_entries> global = {};
+  for(auto const & data : cell_data)
+    for(unsigned int e = 0; e < n_entries; ++e)
+      global[e] += data[e];
+  dealii::Utilities::MPI::sum(dealii::ArrayView<double const>(global.data(), n_entries),
+                              comm,
+                              dealii::ArrayView<double>(global.data(), n_entries));
+
+  // the pressure level is arbitrary, so remove the mean values of the
+  // extrapolation error, increment, and pressure
+  double const volume  = global[0];
+  double const mean_ep = global[4] / volume;
+  double const mean_dp = global[6] / volume;
+  double const mean_p  = global[8] / volume;
+  double const u_rms   = std::sqrt(global[3] / volume);
+  double const p_rms   = std::sqrt(std::max(global[9] / volume - mean_p * mean_p, 1e-300));
+  auto const   centered = [](double const sum, double const sum_sqr, double const mean,
+                           double const vol) {
+    return std::max(sum_sqr - 2. * mean * sum + mean * mean * vol, 0.);
+  };
+
+  // per-step histograms of the four quantities: ratio of extrapolation error
+  // to increment for u and p, and extrapolation error relative to the RMS of
+  // the field for u and p; together with the location of the largest error
+  std::vector<std::vector<unsigned long>> step_hist(4,
+                                                    std::vector<unsigned long>(extrap_diag_n_bins));
+  std::array<double, 4>                     max_value = {};
+  std::array<dealii::Point<dim>, 4>         max_location;
+  for(auto const & data : cell_data)
+  {
+    double const vol = data[0];
+    double const ep2 = centered(data[4], data[5], mean_ep, vol);
+    double const dp2 = centered(data[6], data[7], mean_dp, vol);
+    std::array<double, 4> const values = {
+      {std::sqrt(data[1] / std::max(data[2], 1e-300)),
+       std::sqrt(data[1] / vol) / u_rms,
+       std::sqrt(ep2 / std::max(dp2, 1e-300)),
+       std::sqrt(ep2 / vol) / p_rms}};
+    for(unsigned int k = 0; k < 4; ++k)
+    {
+      ++step_hist[k][extrap_diag_bin(values[k])];
+      if(values[k] > max_value[k])
+      {
+        max_value[k] = values[k];
+        for(unsigned int d = 0; d < dim; ++d)
+          max_location[k][d] = data[10 + d] / vol;
+      }
+    }
+  }
+  for(unsigned int k = 0; k < 4; ++k)
+  {
+    for(unsigned int b = 0; b < extrap_diag_n_bins; ++b)
+      extrap_diag_histograms[k][b] += step_hist[k][b];
+    dealii::Utilities::MPI::sum(
+      dealii::ArrayView<unsigned long const>(step_hist[k].data(), step_hist[k].size()),
+      comm,
+      dealii::ArrayView<unsigned long>(step_hist[k].data(), step_hist[k].size()));
+    auto const min_max = dealii::Utilities::MPI::min_max_avg(max_value[k], comm);
+    max_value[k]       = min_max.max;
+    max_location[k] =
+      dealii::Utilities::MPI::broadcast(comm, max_location[k], min_max.max_index);
+  }
+
+  double const global_ru = std::sqrt(global[1] / global[2]);
+  double const global_rp = std::sqrt(centered(global[4], global[5], mean_ep, volume) /
+                                     centered(global[6], global[7], mean_dp, volume));
+  double const global_eu = std::sqrt(global[1] / volume) / u_rms;
+  double const global_ep =
+    std::sqrt(centered(global[4], global[5], mean_ep, volume) / volume) / p_rms;
+
+  // one line per sample: step, time, dt, global ratios, quantiles 0.99 and
+  // 0.999 and maximum over cells of the four quantities, location of the
+  // maximum of the error relative to the RMS for u and p
+  std::ostringstream line;
+  line << std::scientific << std::setprecision(4) << "EXTRAP " << this->get_time_step_number()
+       << " " << this->get_next_time() << " " << this->get_time_step_size() << " " << global_ru
+       << " " << global_eu << " " << global_rp << " " << global_ep;
+  for(unsigned int k = 0; k < 4; ++k)
+    line << " " << extrap_diag_quantile(step_hist[k], 0.99) << " "
+         << extrap_diag_quantile(step_hist[k], 0.999) << " " << max_value[k];
+  for(unsigned int k : {1u, 3u})
+    for(unsigned int d = 0; d < dim; ++d)
+      line << " " << max_location[k][d];
+  line << " " << std::setprecision(3) << timer.wall_time();
+  this->pcout << line.str() << std::endl;
+
+  ++extrap_diag_n_samples;
+  if(extrap_diag_n_samples % extrap_diag_window == 0)
+  {
+    char const * names[4] = {"ratio_u", "rel_u", "ratio_p", "rel_p"};
+    for(unsigned int k = 0; k < 4; ++k)
+    {
+      dealii::Utilities::MPI::sum(
+        dealii::ArrayView<unsigned long const>(extrap_diag_histograms[k].data(),
+                                               extrap_diag_n_bins),
+        comm,
+        dealii::ArrayView<unsigned long>(extrap_diag_histograms[k].data(), extrap_diag_n_bins));
+      std::ostringstream hist;
+      hist << "EXTRAP_HIST " << names[k] << " " << extrap_diag_first_step << " "
+           << this->get_time_step_number() << " " << extrap_diag_log_min << " "
+           << extrap_diag_log_step;
+      for(auto const c : extrap_diag_histograms[k])
+        hist << " " << c;
+      this->pcout << hist.str() << std::endl;
+      std::fill(extrap_diag_histograms[k].begin(), extrap_diag_histograms[k].end(), 0ul);
+    }
+    extrap_diag_first_step = this->get_time_step_number() + 1;
+  }
+}
 
 
 template<int dim, typename Number>

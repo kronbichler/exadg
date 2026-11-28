@@ -186,7 +186,11 @@ Driver<dim, Number>::setup()
   if(not is_throughput_study)
   {
     postprocessor = application->create_postprocessor();
-    pde_operator->set_matrix_free_needed_for_postprocessing(postprocessor->requires_matrix_free());
+    // the extrapolation diagnostic of the extruded consistent-splitting scheme
+    // evaluates the solution with dealii::MatrixFree as well
+    pde_operator->set_matrix_free_needed_for_postprocessing(
+      postprocessor->requires_matrix_free() or
+      application->get_parameters().solver_settings_extruded.extrapolation_diagnostic_interval > 0);
   }
 
   // setup Navier-Stokes operator

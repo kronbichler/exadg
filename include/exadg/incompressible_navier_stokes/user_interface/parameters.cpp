@@ -902,6 +902,9 @@ Parameters::print_parameters_temporal_discretization(dealii::ConditionalOStream 
 
   if(adaptive_time_stepping)
   {
+    if(calculation_of_time_step_size == TimeStepCalculation::CFL)
+      print_parameter(pcout, "CFL number", cfl);
+
     print_parameter(pcout,
                     "Adaptive time stepping limiting factor",
                     adaptive_time_stepping_limiting_factor);
@@ -911,8 +914,7 @@ Parameters::print_parameters_temporal_discretization(dealii::ConditionalOStream 
     print_parameter(pcout, "Type of CFL condition", adaptive_time_stepping_cfl_type);
   }
 
-
-  // here we do not print quantities such as max_velocity, cfl, time_step_size
+  // here we do not print quantities such as max_velocity, time_step_size
   // because this is done by the time integration scheme (or the functions that
   // calculate the time step size)
 

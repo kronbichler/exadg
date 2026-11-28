@@ -366,6 +366,21 @@ private:
   // vectors): ratio of the achieved residual to the one of the current
   // initial guess
   std::vector<Utilities::StatisticalQuantity> ig_diagnostic_ratio;
+
+  // Diagnostic of the accuracy of the extrapolation of velocity and pressure
+  // with the BDF extrapolation coefficients: per-cell L2 norms of the
+  // difference between the extrapolated and the computed solution, relative
+  // to the increment of the step and to the RMS of the field, collected in
+  // logarithmic histograms. Called before the history vectors are rotated.
+  void
+  extrapolation_diagnostic();
+
+  unsigned int                            extrap_diag_interval = 0;
+  unsigned int                            extrap_diag_window   = 100;
+  unsigned int                            extrap_diag_n_samples = 0;
+  unsigned int                            extrap_diag_first_step = 0;
+  std::vector<std::vector<unsigned long>> extrap_diag_histograms;
+  std::vector<VectorType>                 extrap_diag_vectors;
 };
 
 } // namespace IncNS
