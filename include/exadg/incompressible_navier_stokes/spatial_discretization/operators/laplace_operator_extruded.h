@@ -1286,6 +1286,18 @@ public:
     block_from_scratch = from_scratch;
   }
 
+  // Block-Jacobi preconditioners also on levels with hanging nodes, with
+  // the boxes of compute_block_box(), and optionally with the contribution
+  // of the finer neighbors to the shared nodes of an owned face with hanging
+  // nodes on the neighbor's side in the surrogate; to be set before the
+  // setup of the preconditioner. See hanging_block_jacobi_plan.md.
+  void
+  set_block_hanging_settings(const bool enable, const bool correction)
+  {
+    block_hanging_levels     = enable;
+    block_hanging_correction = correction;
+  }
+
   // Order of the cell batches in vmult_scratch(), see do_vmult_scratch():
   // first the fraction 'split' of the interior cell batches, which do not
   // touch ghost entries, then the cell batches touching ghost entries, then
@@ -1499,7 +1511,8 @@ public:
     block_indices.clear();
     block_eigenvectors.clear();
     block_eigenvalues.clear();
-    if(Utilities::MPI::max(has_hanging_nodes() ? 1 : 0, dof_handler->get_mpi_communicator()) == 1)
+    if(!block_hanging_levels &&
+       Utilities::MPI::max(has_hanging_nodes() ? 1 : 0, dof_handler->get_mpi_communicator()) == 1)
       return false;
 
     const unsigned int degree        = matrix_free.get_shape_info().data[0].fe_degree;
@@ -1540,25 +1553,21 @@ public:
         for(unsigned int i = 0; i < dof_indices.size(); ++i)
           lexicographic_indices[hierarchic_to_lexicographic[i]] = dof_indices[i];
 
-        // index ranges of the owned nodes
+        // index ranges of the owned nodes, see compute_block_box()
+        const BlockBox                box = compute_block_box(cell_it);
         std::array<unsigned int, dim> start, size;
-        std::array<bool, dim>         has_upper_neighbor;
         for(unsigned int d = 0; d < dim; ++d)
         {
-          const auto has_neighbor = [&](const unsigned int face) {
-            return !cell_it->at_boundary(face) || cell_it->has_periodic_neighbor(face);
-          };
-          start[d]              = has_neighbor(2 * d) ? 1 : 0;
-          size[d]               = nn - start[d];
-          has_upper_neighbor[d] = has_neighbor(2 * d + 1);
+          start[d] = box.start[d];
+          size[d]  = box.end[d] - box.start[d];
         }
         for(unsigned int d = 0; d < dim; ++d)
           block_sizes.push_back(size[d]);
 
         // unknowns of the block, with periodic constraints resolved
-        for(unsigned int i2 = start[dim - 1]; i2 < nn; ++i2)
-          for(unsigned int i1 = start[1]; i1 < nn; ++i1)
-            for(unsigned int i0 = start[0]; i0 < nn; ++i0)
+        for(unsigned int i2 = start[dim - 1]; i2 < box.end[dim - 1]; ++i2)
+          for(unsigned int i1 = start[1]; i1 < box.end[1]; ++i1)
+            for(unsigned int i0 = start[0]; i0 < box.end[0]; ++i0)
             {
               types::global_dof_index index = lexicographic_indices[(i2 * nn + i1) * nn + i0];
               if(constraints.is_constrained(index))
@@ -1609,10 +1618,24 @@ public:
               mass[a * n + b]    = h[d] * mass_ref[ia * nn + ib];
               laplace[a * n + b] = factor_laplace / h[d] * stiffness_ref[ia * nn + ib];
             }
-          if(has_upper_neighbor[d])
+          // contribution of the neighbor to a shared owned node: of the
+          // same level on the upper face, and optionally of the finer
+          // neighbors (extent h/2) on an owned upper or lower face with
+          // hanging nodes on the neighbor's side
+          if(box.upper_same_level[d])
           {
             mass[n * n - 1] += h[d] * mass_ref[0];
             laplace[n * n - 1] += factor_laplace / h[d] * stiffness_ref[0];
+          }
+          if(block_hanging_correction && box.upper_finer[d])
+          {
+            mass[n * n - 1] += 0.5 * h[d] * mass_ref[0];
+            laplace[n * n - 1] += factor_laplace / (0.5 * h[d]) * stiffness_ref[0];
+          }
+          if(block_hanging_correction && box.lower_finer[d])
+          {
+            mass[0] += 0.5 * h[d] * mass_ref[nn * nn - 1];
+            laplace[0] += factor_laplace / (0.5 * h[d]) * stiffness_ref[nn * nn - 1];
           }
           eigenvalues.resize(n);
           eigenvectors.resize(n * n);
@@ -1636,6 +1659,174 @@ public:
       return false;
     }
     return true;
+  }
+
+  // Box of the owned nodes of the block of a cell for the block-Jacobi
+  // preconditioners: the lexicographic nodes [start_d, end_d) in each
+  // direction d. A face of the cell belongs to the cell if it is the upper
+  // face, if it is at the boundary, or if the neighbor across the lower face
+  // is finer (hanging nodes on the neighbor's side, so no neighbor can own
+  // the face); the lower face shared with a neighbor of the same level
+  // belongs to that neighbor. A face with hanging nodes on this cell's side
+  // (neighbor coarser) is excluded, as its DoFs are constrained. The flags
+  // tell which owned faces are shared with a neighbor, to add the
+  // neighbor's contribution to the 1D matrices of the surrogate: of the same
+  // level (upper face) or finer (upper or lower face). See
+  // hanging_block_jacobi_plan.md.
+  struct BlockBox
+  {
+    std::array<unsigned int, dim> start, end;
+    std::array<bool, dim>         upper_same_level;
+    std::array<bool, dim>         upper_finer;
+    std::array<bool, dim>         lower_finer;
+    bool                          has_hanging_face;
+  };
+
+  BlockBox
+  compute_block_box(const typename DoFHandler<dim>::cell_iterator & cell_it) const
+  {
+    const unsigned int nn = dof_handler->get_fe().degree + 1;
+    // 0: boundary, 1: same level, 2: neighbor coarser, 3: neighbor finer
+    const auto classify = [&](const unsigned int face) -> unsigned int {
+      const bool periodic = cell_it->has_periodic_neighbor(face);
+      if(cell_it->at_boundary(face) && !periodic)
+        return 0;
+      const auto neighbor = periodic ? cell_it->periodic_neighbor(face) : cell_it->neighbor(face);
+      if(neighbor->has_children())
+        return 3;
+      if(neighbor->level() < cell_it->level())
+        return 2;
+      return 1;
+    };
+    BlockBox box;
+    box.has_hanging_face = false;
+    for(unsigned int d = 0; d < dim; ++d)
+    {
+      const unsigned int lower = classify(2 * d), upper = classify(2 * d + 1);
+      box.start[d]            = (lower == 0 || lower == 3) ? 0 : 1;
+      box.end[d]              = upper == 2 ? nn - 1 : nn;
+      box.upper_same_level[d] = upper == 1;
+      box.upper_finer[d]      = upper == 3;
+      box.lower_finer[d]      = lower == 3;
+      box.has_hanging_face    = box.has_hanging_face || lower >= 2 || upper >= 2;
+    }
+    return box;
+  }
+
+  // Print statistics of the boxes of compute_block_box() over the processes:
+  // the share of cells with hanging faces, the cells with nodes of hanging
+  // entities inside their box (configurations not covered by the rules of
+  // compute_block_box(), whose nodes would be masked out), and the locally
+  // owned unknowns covered by no box of this process or by more than one.
+  // Unknowns are the indices referenced by the cells after the
+  // replacement of the hanging DoFs by the ones of the coarse side. Must be
+  // called on all processes.
+  void
+  print_block_box_statistics(const std::string & label) const
+  {
+    const MPI_Comm     comm     = dof_handler->get_mpi_communicator();
+    const unsigned int degree   = dof_handler->get_fe().degree;
+    const unsigned int nn       = degree + 1;
+    const unsigned int n_stored = Utilities::pow(degree == 1 ? 2 : 3, dim);
+    const unsigned int n_owned =
+      matrix_free.get_dof_info().vector_partitioner->locally_owned_size();
+    const unsigned int n_batches = matrix_free.n_cell_batches();
+    AssertThrow(degree > 1, ExcNotImplemented());
+
+    const auto entity_length = [&](const unsigned int e) {
+      unsigned int length = 1;
+      for(unsigned int d = 0, j = e; d < dim; ++d, j /= 3)
+        if(j % 3 == 1)
+          length *= degree - 1;
+      return length;
+    };
+    const auto entity_class = [&](const unsigned int i) {
+      return i == 0 ? 0u : (i == degree ? 2u : 1u);
+    };
+
+    // unknowns: referenced by any cell
+    std::vector<unsigned char> is_unknown(n_owned, 0);
+    for(unsigned int cell = 0; cell < n_batches; ++cell)
+      for(unsigned int e = 0; e < n_stored; ++e)
+        for(unsigned int v = 0; v < matrix_free.n_active_entries_per_cell_batch(cell); ++v)
+        {
+          const unsigned int start = compressed_dof_indices[(cell * n_stored + e) * n_lanes + v];
+          if(start != numbers::invalid_unsigned_int)
+            for(unsigned int i = start; i < start + entity_length(e); ++i)
+              if(i < n_owned)
+                is_unknown[i] = 1;
+        }
+
+    // replaced (hanging) entities per cell and lane
+    std::vector<unsigned char> replaced(compressed_dof_indices.size(), 0);
+    for(const unsigned int position : positions_replaced_by_hanging_nodes)
+      replaced[position] = 1;
+
+    std::vector<unsigned char> coverage(n_owned, 0);
+    unsigned int               n_cells = 0, n_hanging = 0, n_masked = 0;
+    for(unsigned int cell = 0; cell < n_batches; ++cell)
+      for(unsigned int lane = 0; lane < matrix_free.n_active_entries_per_cell_batch(cell); ++lane)
+      {
+        const BlockBox box = compute_block_box(matrix_free.get_cell_iterator(cell, lane));
+        ++n_cells;
+        n_hanging += box.has_hanging_face ? 1 : 0;
+        bool masked = false;
+        for(unsigned int i2 = (dim == 3 ? box.start[2] : 0); i2 < (dim == 3 ? box.end[2] : 1); ++i2)
+          for(unsigned int i1 = box.start[1]; i1 < box.end[1]; ++i1)
+            for(unsigned int i0 = box.start[0]; i0 < box.end[0]; ++i0)
+            {
+              const std::array<unsigned int, 3> node   = {{i0, i1, i2}};
+              unsigned int                      entity = 0, offset = 0, stride_e = 1, stride_o = 1;
+              for(unsigned int d = 0; d < dim; ++d)
+              {
+                const unsigned int c = entity_class(node[d]);
+                entity += c * stride_e;
+                stride_e *= 3;
+                if(c == 1)
+                {
+                  offset += (node[d] - 1) * stride_o;
+                  stride_o *= degree - 1;
+                }
+              }
+              const unsigned int position = (cell * n_stored + entity) * n_lanes + lane;
+              if(replaced[position])
+              {
+                masked = true;
+                continue;
+              }
+              const unsigned int start = compressed_dof_indices[position];
+              if(start == numbers::invalid_unsigned_int)
+                continue;
+              const unsigned int index = start + offset;
+              if(index < n_owned && coverage[index] < 255)
+                ++coverage[index];
+            }
+        n_masked += masked ? 1 : 0;
+      }
+    (void)nn;
+
+    unsigned int n_unknowns = 0, n_uncovered = 0, n_twice = 0;
+    for(unsigned int i = 0; i < n_owned; ++i)
+      if(is_unknown[i])
+      {
+        ++n_unknowns;
+        n_uncovered += coverage[i] == 0 ? 1 : 0;
+        n_twice += coverage[i] > 1 ? 1 : 0;
+      }
+
+    const auto share = [](const unsigned int a, const unsigned int b) {
+      return b > 0 ? double(a) / b : 0.;
+    };
+    if(Utilities::MPI::this_mpi_process(comm) == 0)
+      std::cout << "Block boxes of FE Laplace operator <"
+                << (std::is_same_v<Number, double> ? "double" : "float") << "> " << label
+                << ", degree " << degree << ", per process:" << std::endl;
+    Helper::print_time(share(n_hanging, n_cells), "Cells with hanging faces", comm);
+    Helper::print_time(n_masked, "Cells with masked nodes", comm);
+    Helper::print_time(share(n_uncovered, n_unknowns), "Unknowns in no local box", comm);
+    Helper::print_time(n_twice, "Unknowns in several boxes", comm);
+    if(Utilities::MPI::this_mpi_process(comm) == 0)
+      std::cout << std::endl;
   }
 
   // Variant of setup_block_inverse() with blocks on patches of 2^dim cells,
@@ -1884,13 +2075,17 @@ public:
   // fixed-point iteration. The batches with unknowns whose result is only
   // complete after the exchange with other processes ("interface batches")
   // and the leftovers run after the loop. Lanes without a block
-  // repeat the first lane and are masked out. Returns false (and sets up
-  // nothing) if the mesh has hanging nodes or the degree is 1. Uses the
-  // current factor_mass and factor_laplace.
+  // repeat the first lane and are masked out. On meshes with hanging nodes
+  // (if enabled by set_block_hanging_settings()), the blocks own the boxes
+  // of compute_block_box(), and the hanging entities are neither read nor
+  // written. Returns false (and sets up nothing) if the mesh has hanging
+  // nodes without that setting, if a box contains hanging entities, or if
+  // the degree is 1. Uses the current factor_mass and factor_laplace.
   bool
   setup_block_batches()
   {
     block_batch_start.clear();
+    block_batch_end.clear();
     block_batch_fe_indices.clear();
     block_batch_scratch_indices.clear();
     block_batch_unconstrained.clear();
@@ -1908,7 +2103,8 @@ public:
     // (default), or the result of the operator from the scratch array, see
     // set_block_from_scratch()
     setup_scratch();
-    if(Utilities::MPI::max(has_hanging_nodes() || degree < 2 ? 1 : 0, comm) == 1)
+    if(Utilities::MPI::max(((has_hanging_nodes() && !block_hanging_levels) || degree < 2) ? 1 : 0,
+                           comm) == 1)
       return false;
 
     const unsigned int nn            = degree + 1;
@@ -1947,18 +2143,39 @@ public:
     };
     compute_finished_after();
 
+    // entities replaced by the ones of the coarse side of hanging nodes, and
+    // the unknowns, i.e., the entries referenced by the cells
+    std::vector<unsigned char> replaced(compressed_dof_indices.size(), 0);
+    for(const unsigned int position : positions_replaced_by_hanging_nodes)
+      replaced[position] = 1;
+    std::vector<unsigned char> is_unknown(n_owned, 0);
+    for(unsigned int cell = 0; cell < n_batches; ++cell)
+      for(unsigned int e = 0; e < n_stored; ++e)
+        for(unsigned int v = 0; v < matrix_free.n_active_entries_per_cell_batch(cell); ++v)
+        {
+          const unsigned int first = compressed_dof_indices[(cell * n_stored + e) * n_lanes + v];
+          if(first == numbers::invalid_unsigned_int)
+            continue;
+          unsigned int length = 1;
+          for(unsigned int d = 0, j = e; d < dim; ++d, j /= 3)
+            if(j % 3 == 1)
+              length *= degree - 1;
+          for(unsigned int i = first; i < std::min(first + length, n_owned); ++i)
+            is_unknown[i] = 1;
+        }
+
     struct BlockInfo
     {
       unsigned int                  cell, lane;
-      std::array<unsigned int, dim> start;
+      std::array<unsigned int, dim> start, end;
       std::vector<unsigned int>     owned_entities;
       std::vector<unsigned int>     unknowns;
       std::vector<double>           data;
     };
     // blocks per signature, key[0] = 1 for the interface blocks
-    std::map<std::array<unsigned int, dim + 1>, std::vector<BlockInfo>> blocks;
-    std::vector<unsigned char>                                          covered(n_owned, 0);
-    bool                                                                supported = true;
+    std::map<std::array<unsigned int, 2 * dim + 1>, std::vector<BlockInfo>> blocks;
+    std::vector<unsigned char>                                              covered(n_owned, 0);
+    bool                                                                    supported = true;
     std::vector<double> mass, laplace, eigenvalues, eigenvectors;
     const auto          entity_class = [&](const unsigned int i) {
       return i == 0 ? 0u : (i == degree ? 2u : 1u);
@@ -1967,24 +2184,22 @@ public:
     for(unsigned int cell = 0; cell < n_batches; ++cell)
       for(unsigned int lane = 0; lane < matrix_free.n_active_entries_per_cell_batch(cell); ++lane)
       {
-        const auto            cell_it = matrix_free.get_cell_iterator(cell, lane);
-        BlockInfo             block;
-        std::array<bool, dim> has_upper_neighbor;
+        // box of the owned nodes, see compute_block_box()
+        const auto     cell_it = matrix_free.get_cell_iterator(cell, lane);
+        const BlockBox box     = compute_block_box(cell_it);
+        BlockInfo      block;
         block.cell = cell;
         block.lane = lane;
         for(unsigned int d = 0; d < dim; ++d)
         {
-          const auto has_neighbor = [&](const unsigned int face) {
-            return !cell_it->at_boundary(face) || cell_it->has_periodic_neighbor(face);
-          };
-          block.start[d]        = has_neighbor(2 * d) ? 1 : 0;
-          has_upper_neighbor[d] = has_neighbor(2 * d + 1);
+          block.start[d] = box.start[d];
+          block.end[d]   = box.end[d];
         }
         for(unsigned int e = 0; e < n_stored; ++e)
         {
           bool owned = true;
           for(unsigned int d = 0, j = e; d < dim; ++d, j /= 3)
-            if(j % 3 == 0 && block.start[d] == 1)
+            if((j % 3 == 0 && block.start[d] == 1) || (j % 3 == 2 && block.end[d] < nn))
               owned = false;
           if(owned)
             block.owned_entities.push_back(e);
@@ -1994,9 +2209,9 @@ public:
         // indices; interface blocks have unknowns not owned by this process
         // or only complete after the exchange
         bool interface = false;
-        for(unsigned int i2 = block.start[dim - 1]; i2 < nn; ++i2)
-          for(unsigned int i1 = block.start[1]; i1 < nn; ++i1)
-            for(unsigned int i0 = block.start[0]; i0 < nn; ++i0)
+        for(unsigned int i2 = block.start[dim - 1]; i2 < block.end[dim - 1]; ++i2)
+          for(unsigned int i1 = block.start[1]; i1 < block.end[1]; ++i1)
+            for(unsigned int i0 = block.start[0]; i0 < block.end[0]; ++i0)
             {
               const std::array<unsigned int, 3> node   = {{i0, i1, i2}};
               unsigned int                      entity = 0, offset = 0, stride_e = 1, stride_o = 1;
@@ -2011,9 +2226,11 @@ public:
                   stride_o *= degree - 1;
                 }
               }
-              const unsigned int start_index =
-                compressed_dof_indices[(cell * n_stored + entity) * n_lanes + lane];
-              if(start_index == numbers::invalid_unsigned_int)
+              const unsigned int position    = (cell * n_stored + entity) * n_lanes + lane;
+              const unsigned int start_index = compressed_dof_indices[position];
+              // hanging entities inside the box are not covered by the rules
+              // of compute_block_box()
+              if(start_index == numbers::invalid_unsigned_int || replaced[position])
               {
                 supported = false;
                 continue;
@@ -2049,7 +2266,7 @@ public:
         std::vector<double> values_data;
         for(unsigned int d = 0; d < dim; ++d)
         {
-          const unsigned int n = nn - block.start[d];
+          const unsigned int n = block.end[d] - block.start[d];
           mass.assign(n * n, 0.);
           laplace.assign(n * n, 0.);
           for(unsigned int a = 0; a < n; ++a)
@@ -2059,10 +2276,22 @@ public:
               mass[a * n + b]    = h[d] * mass_ref[ia * nn + ib];
               laplace[a * n + b] = factor_laplace / h[d] * stiffness_ref[ia * nn + ib];
             }
-          if(has_upper_neighbor[d])
+          // neighbor contributions to shared owned nodes as in
+          // setup_block_inverse()
+          if(box.upper_same_level[d])
           {
             mass[n * n - 1] += h[d] * mass_ref[0];
             laplace[n * n - 1] += factor_laplace / h[d] * stiffness_ref[0];
+          }
+          if(block_hanging_correction && box.upper_finer[d])
+          {
+            mass[n * n - 1] += 0.5 * h[d] * mass_ref[0];
+            laplace[n * n - 1] += factor_laplace / (0.5 * h[d]) * stiffness_ref[0];
+          }
+          if(block_hanging_correction && box.lower_finer[d])
+          {
+            mass[0] += 0.5 * h[d] * mass_ref[nn * nn - 1];
+            laplace[0] += factor_laplace / (0.5 * h[d]) * stiffness_ref[nn * nn - 1];
           }
           eigenvalues.resize(n);
           eigenvectors.resize(n * n);
@@ -2074,10 +2303,13 @@ public:
         }
         block.data.insert(block.data.end(), values_data.begin(), values_data.end());
 
-        std::array<unsigned int, dim + 1> key;
+        std::array<unsigned int, 2 * dim + 1> key;
         key[0] = interface ? 1 : 0;
         for(unsigned int d = 0; d < dim; ++d)
-          key[d + 1] = block.start[d];
+        {
+          key[d + 1]       = block.start[d];
+          key[dim + d + 1] = block.end[d];
+        }
         blocks[key].push_back(std::move(block));
       }
 
@@ -2096,7 +2328,7 @@ public:
       VectorType inverse_diagonal;
       compute_inverse_diagonal(inverse_diagonal);
       for(unsigned int i = 0; i < n_owned; ++i)
-        if(!covered[i] && !constrained[i])
+        if(!covered[i] && !constrained[i] && is_unknown[i])
         {
           leftover_indices.push_back(i);
           leftover_inverse_diagonal.push_back(inverse_diagonal.local_element(i));
@@ -2207,18 +2439,24 @@ public:
     {
       const BatchInfo &              batch  = batches[b];
       const unsigned int             n_fill = batch.members.size();
-      std::array<unsigned char, dim> start;
+      std::array<unsigned char, dim> start, end;
       for(unsigned int d = 0; d < dim; ++d)
+      {
         start[d] = batch.members[0]->start[d];
+        end[d]   = batch.members[0]->end[d];
+      }
       block_batch_start.push_back(start);
+      block_batch_end.push_back(end);
       for(unsigned int e = 0; e < n_stored; ++e)
       {
         bool all_valid = true;
         for(unsigned int v = 0; v < n_lanes; ++v)
         {
-          const BlockInfo *  block = batch.members[v < n_fill ? v : 0];
+          const BlockInfo *  block    = batch.members[v < n_fill ? v : 0];
+          const unsigned int position = (block->cell * n_stored + e) * n_lanes + block->lane;
+          // hanging entities lie outside the box: neither read nor written
           const unsigned int index =
-            compressed_dof_indices[(block->cell * n_stored + e) * n_lanes + block->lane];
+            replaced[position] ? numbers::invalid_unsigned_int : compressed_dof_indices[position];
           block_batch_fe_indices.push_back(index);
           block_batch_scratch_indices.push_back(scratch_indices[(b * n_stored + e) * n_lanes + v]);
           all_valid = all_valid && index != numbers::invalid_unsigned_int;
@@ -3831,6 +4069,7 @@ private:
   // the loop); the leftovers with their inverse diagonal; the chunks whose
   // residual is needed after the loop; and a vector with zero ghost entries
   std::vector<std::array<unsigned char, dim>> block_batch_start;
+  std::vector<std::array<unsigned char, dim>> block_batch_end;
   std::vector<unsigned int>                   block_batch_fe_indices;
   std::vector<unsigned int>                   block_batch_scratch_indices;
   std::vector<unsigned char>                  block_batch_unconstrained;
@@ -3843,7 +4082,9 @@ private:
   std::vector<Number>                         leftover_inverse_diagonal;
   std::vector<unsigned char>                  block_residual_chunks;
   mutable VectorType                          block_input;
-  bool                                        block_from_scratch = true;
+  bool                                        block_from_scratch       = true;
+  bool                                        block_hanging_levels     = false;
+  bool                                        block_hanging_correction = false;
 
   template<bool from_scratch>
   void
@@ -3929,7 +4170,7 @@ private:
     const std::array<unsigned char, dim> & start = block_batch_start[b];
     std::array<unsigned int, dim>          size;
     for(unsigned int d = 0; d < dim; ++d)
-      size[d] = nn - start[d];
+      size[d] = block_batch_end[b][d] - start[d];
     const auto owned_position =
       [&](const unsigned int i0, const unsigned int i1, const unsigned int i2) {
         return ((i2 + (dim == 3 ? start[dim - 1] : 0)) * nn + i1 + start[1]) * nn + i0 + start[0];

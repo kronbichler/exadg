@@ -1751,6 +1751,8 @@ public:
       mg_matrices[level].set_loop_settings(settings.fe_overlap_split,
                                            settings.fe_mpi_progress_interval);
       mg_matrices[level].set_block_from_scratch(settings.fe_block_from_scratch);
+      mg_matrices[level].set_block_hanging_settings(settings.fe_block_hanging_levels,
+                                                    settings.fe_block_hanging_correction);
       mg_matrices[level].set_shared_memory(settings.fe_shared_memory,
                                            settings.transfer_ranks_per_node);
     }
@@ -1883,6 +1885,8 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
       mg_matrices[level].set_loop_settings(settings.fe_overlap_split,
                                            settings.fe_mpi_progress_interval);
       mg_matrices[level].set_block_from_scratch(settings.fe_block_from_scratch);
+      mg_matrices[level].set_block_hanging_settings(settings.fe_block_hanging_levels,
+                                                    settings.fe_block_hanging_correction);
       mg_matrices[level].set_shared_memory(settings.fe_shared_memory,
                                            settings.transfer_ranks_per_node);
     }
@@ -2303,6 +2307,12 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
       if(not this->is_test &&
          mg_matrices[level].get_matrix_free().get_dof_handler().get_fe().degree > 1)
         mg_matrices[level].print_exchange_statistics("on level " + std::to_string(level));
+      // boxes of the block-Jacobi preconditioner on levels with hanging
+      // nodes, see hanging_block_jacobi_plan.md
+      if(not this->is_test && fe_block_jacobi > 0 &&
+         mg_matrices[level].get_matrix_free().get_dof_handler().get_fe().degree > 1 &&
+         Utilities::MPI::max(mg_matrices[level].has_hanging_nodes() ? 1 : 0, MPI_COMM_WORLD) == 1)
+        mg_matrices[level].print_block_box_statistics("on level " + std::to_string(level));
 
       // For float, we use the bf16 representation
       if constexpr(std::is_same_v<Number, float>)

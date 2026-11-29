@@ -273,6 +273,23 @@ test(const unsigned int degree, const unsigned int n_refinements)
   check_vmult_scratch(pcout, op, src, dst, tolerance<Number>());
   check_chebyshev(
     pcout, op, inverse_diagonal, tolerance<Number>(), op.get_matrix_free().get_constrained_dofs());
+
+  // block-Jacobi preconditioners with the boxes of compute_block_box(),
+  // including the contribution of the finer neighbors in the surrogate
+  if(degree > 1)
+  {
+    op.set_block_hanging_settings(true, true);
+    const bool supported = op.setup_block_inverse(constraints);
+    pcout << "  " << std::left << std::setw(46) << "block inverse set up"
+          << ": " << (supported ? "OK" : "FAILED") << std::endl;
+    if(supported)
+      check_block_inverse_fe(pcout, op, false);
+    const bool supported_embedded = op.setup_block_batches();
+    pcout << "  " << std::left << std::setw(46) << "vectorized block inverse set up"
+          << ": " << (supported_embedded ? "OK" : "FAILED") << std::endl;
+    if(supported && supported_embedded)
+      check_embedded_block_inverse_fe(pcout, op);
+  }
   pcout << std::endl;
 }
 

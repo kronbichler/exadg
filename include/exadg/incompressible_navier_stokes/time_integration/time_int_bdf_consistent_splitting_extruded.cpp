@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <iomanip>
 #include <sstream>
 
@@ -277,6 +278,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::TimeIntBDFConsistentSplittin
   ig_diagnostic_interval                  = settings.initial_guess_diagnostic_interval;
   extrap_diag_interval                    = settings.extrapolation_diagnostic_interval;
   extrap_diag_window = std::max(1u, settings.extrapolation_diagnostic_window);
+  extrap_diag_dump_interval = settings.extrapolation_diagnostic_dump_interval;
   fused_momentum_rhs                      = settings.fused_momentum_rhs;
   momentum_rhs_norm_interval              = std::max(1u, settings.momentum_rhs_norm_interval);
   check_fused_momentum_rhs                = settings.check_fused_momentum_rhs;
@@ -1949,8 +1951,13 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::extrapolation_diagnostic()
   pressure_np.update_ghost_values();
 
   // per-cell integrals: 0: volume, 1: |e_u|^2, 2: |d_u|^2, 3: |u|^2,
-  // 4: e_p, 5: e_p^2, 6: d_p, 7: d_p^2, 8: p, 9: p^2, 10-12: x*volume
-  constexpr unsigned int                 n_entries = 13;
+  // 4: e_p, 5: e_p^2, 6: d_p, 7: d_p^2, 8: p, 9: p^2, 10-12: x*volume;
+  // per-cell maxima over the quadrature points of the velocity u^{n+1} in
+  // reference coordinates of the unit cell, J^{-1} u: 13: Euclidean norm (the
+  // quantity of the CFL condition), 14: 1-norm, 15: max-norm; 16-18: integral
+  // of the length of the cell along the reference directions, |J e_d|;
+  // 19: maximum of |u| over the quadrature points
+  constexpr unsigned int                 n_entries = 20;
   std::vector<std::array<double, n_entries>> cell_data;
   cell_data.reserve(mf.n_cell_batches() * dealii::VectorizedArray<Number>::size());
   {
@@ -1969,6 +1976,33 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::extrapolation_diagnostic()
         {
           VA const JxW = fe_u.JxW(q);
           sums[v - 1] += fe_u.get_value(q).norm_square() * JxW;
+          if(v == 4)
+          {
+            auto const u     = fe_u.get_value(q);
+            auto const inv_t = fe_u.inverse_jacobian(q); // (i,j): d xhat_j / d x_i
+            VA         n2 = 0., n1 = 0., ninf = 0.;
+            for(unsigned int j = 0; j < dim; ++j)
+            {
+              VA r = inv_t[0][j] * u[0];
+              for(unsigned int i = 1; i < dim; ++i)
+                r += inv_t[i][j] * u[i];
+              n2 += r * r;
+              n1 += std::abs(r);
+              ninf = std::max(ninf, std::abs(r));
+            }
+            sums[13] = std::max(sums[13], std::sqrt(n2));
+            sums[14] = std::max(sums[14], n1);
+            sums[15] = std::max(sums[15], ninf);
+            sums[19] = std::max(sums[19], u.norm());
+            auto const jac = dealii::invert(dealii::transpose(inv_t));
+            for(unsigned int j = 0; j < dim; ++j)
+            {
+              VA h2 = jac[0][j] * jac[0][j];
+              for(unsigned int i = 1; i < dim; ++i)
+                h2 += jac[i][j] * jac[i][j];
+              sums[16 + j] += std::sqrt(h2) * JxW;
+            }
+          }
           if(v == 2)
           {
             sums[0] += JxW;
@@ -2035,8 +2069,10 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::extrapolation_diagnostic()
                                                     std::vector<unsigned long>(extrap_diag_n_bins));
   std::array<double, 4>                     max_value = {};
   std::array<dealii::Point<dim>, 4>         max_location;
-  for(auto const & data : cell_data)
+  unsigned int                              max_rel_u_cell = 0;
+  for(unsigned int c = 0; c < cell_data.size(); ++c)
   {
+    auto const & data = cell_data[c];
     double const vol = data[0];
     double const ep2 = centered(data[4], data[5], mean_ep, vol);
     double const dp2 = centered(data[6], data[7], mean_dp, vol);
@@ -2051,6 +2087,8 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::extrapolation_diagnostic()
       if(values[k] > max_value[k])
       {
         max_value[k] = values[k];
+        if(k == 1)
+          max_rel_u_cell = c;
         for(unsigned int d = 0; d < dim; ++d)
           max_location[k][d] = data[10 + d] / vol;
       }
@@ -2068,6 +2106,90 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::extrapolation_diagnostic()
     max_value[k]       = min_max.max;
     max_location[k] =
       dealii::Utilities::MPI::broadcast(comm, max_location[k], min_max.max_index);
+  }
+
+  // local Courant measures: data of the cell of the largest relative velocity
+  // error and of the cells with the largest velocity in reference coordinates
+  // in the Euclidean norm and the 1-norm
+  auto const global_cell_data = [&](unsigned int const local_index, double const value) {
+    std::array<double, n_entries> data = {};
+    if(local_index < cell_data.size())
+      data = cell_data[local_index];
+    auto const min_max = dealii::Utilities::MPI::min_max_avg(value, comm);
+    MPI_Bcast(data.data(), n_entries, MPI_DOUBLE, min_max.max_index, comm);
+    return data;
+  };
+  std::array<unsigned int, 2> max_ref_cell = {};
+  std::array<double, 2>       max_ref      = {};
+  for(unsigned int c = 0; c < cell_data.size(); ++c)
+    for(unsigned int k = 0; k < 2; ++k)
+      if(cell_data[c][13 + k] > max_ref[k])
+      {
+        max_ref[k]      = cell_data[c][13 + k];
+        max_ref_cell[k] = c;
+      }
+  {
+    double rel_u_local = 0.;
+    if(!cell_data.empty())
+    {
+      auto const & d = cell_data[max_rel_u_cell];
+      rel_u_local    = std::sqrt(d[1] / d[0]) / u_rms;
+    }
+    std::array<std::array<double, n_entries>, 3> const courant_cells = {
+      {global_cell_data(max_rel_u_cell, rel_u_local),
+       global_cell_data(max_ref_cell[0], max_ref[0]),
+       global_cell_data(max_ref_cell[1], max_ref[1])}};
+    double const scale =
+      this->get_time_step_size() *
+      std::pow(this->param.degree_u, this->param.cfl_exponent_fe_degree_velocity);
+    // one line per sample: dt, the CFL factor of the time step control, and
+    // for the three cells (max rel_u, max |J^{-1}u|_2, max |J^{-1}u|_1):
+    // location, local CFL numbers dt k^1.5 |J^{-1}u| in the Euclidean norm,
+    // 1-norm, max-norm, mean cell lengths along the reference directions,
+    // and max |u|
+    std::ostringstream line;
+    line << std::scientific << std::setprecision(4) << "COURANT " << this->get_time_step_number()
+         << " " << this->get_time_step_size() << " " << factor_cfl;
+    for(auto const & d : courant_cells)
+    {
+      for(unsigned int e = 0; e < dim; ++e)
+        line << " " << d[10 + e] / std::max(d[0], 1e-300);
+      for(unsigned int e = 13; e < 16; ++e)
+        line << " " << scale * d[e];
+      for(unsigned int e = 16; e < 16 + dim; ++e)
+        line << " " << d[e] / std::max(d[0], 1e-300);
+      line << " " << d[19];
+    }
+    this->pcout << line.str() << std::endl;
+
+    if(extrap_diag_dump_interval > 0 &&
+       this->get_time_step_number() % extrap_diag_dump_interval == 0)
+    {
+      // per-cell dump: center, volume, local CFL numbers in the three norms,
+      // mean cell lengths, max |u|, and the four extrapolation quantities
+      std::ofstream file("courant_" + std::to_string(this->get_time_step_number()) + "_" +
+                         std::to_string(dealii::Utilities::MPI::this_mpi_process(comm)) + ".txt");
+      file << std::scientific << std::setprecision(5);
+      file << "# step " << this->get_time_step_number() << " dt " << this->get_time_step_size()
+           << " cfl " << this->cfl << " u_rms " << u_rms << " p_rms " << p_rms << std::endl;
+      file << "# x y z vol C2 C1 Cinf h0 h1 h2 umax ratio_u rel_u ratio_p rel_p" << std::endl;
+      for(auto const & d : cell_data)
+      {
+        double const vol = d[0];
+        double const ep2 = centered(d[4], d[5], mean_ep, vol);
+        double const dp2 = centered(d[6], d[7], mean_dp, vol);
+        for(unsigned int e = 0; e < dim; ++e)
+          file << d[10 + e] / vol << " ";
+        file << vol;
+        for(unsigned int e = 13; e < 16; ++e)
+          file << " " << scale * d[e];
+        for(unsigned int e = 16; e < 16 + dim; ++e)
+          file << " " << d[e] / vol;
+        file << " " << d[19] << " " << std::sqrt(d[1] / std::max(d[2], 1e-300)) << " "
+             << std::sqrt(d[1] / vol) / u_rms << " " << std::sqrt(ep2 / std::max(dp2, 1e-300))
+             << " " << std::sqrt(ep2 / vol) / p_rms << "\n";
+      }
+    }
   }
 
   double const global_ru = std::sqrt(global[1] / global[2]);

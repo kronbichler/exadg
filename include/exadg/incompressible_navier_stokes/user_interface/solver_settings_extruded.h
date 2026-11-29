@@ -76,6 +76,12 @@ struct SolverSettingsExtruded
   // printed
   unsigned int extrapolation_diagnostic_window = 100;
 
+  // time steps between per-cell dumps of the extrapolation diagnostic
+  // together with the local Courant measures (files courant_<step>_<rank>.txt
+  // in the working directory), 0 to disable; only effective at steps where
+  // the extrapolation diagnostic runs
+  unsigned int extrapolation_diagnostic_dump_interval = 0;
+
   // exchange the face data of the Raviart-Thomas operator via shared memory
   // within a node
   bool rt_shared_memory = true;
@@ -125,6 +131,12 @@ struct SolverSettingsExtruded
   // of the cell loop from the result of the operator in the scratch array
   // instead of the stored residual
   bool fe_block_from_scratch = false;
+
+  // block Jacobi also on the FE levels with hanging nodes, and the
+  // contribution of the finer neighbors to the shared nodes of the faces
+  // with hanging nodes in the surrogate, see hanging_block_jacobi_plan.md
+  bool fe_block_hanging_levels     = false;
+  bool fe_block_hanging_correction = false;
 
   // --- communication of the FE levels ---
 
@@ -218,6 +230,10 @@ struct SolverSettingsExtruded
                         extrapolation_diagnostic_window,
                         "Diagnostic samples per printed histogram of the extrapolation accuracy",
                         dealii::Patterns::Integer(1));
+      prm.add_parameter("ExtrapolationDiagnosticDumpInterval",
+                        extrapolation_diagnostic_dump_interval,
+                        "Time steps between per-cell dumps of the extrapolation diagnostic and "
+                        "local Courant measures, 0 = off");
       prm.add_parameter("RTSharedMemory",
                         rt_shared_memory,
                         "Exchange RT face data via shared memory within a node");
@@ -269,6 +285,12 @@ struct SolverSettingsExtruded
       prm.add_parameter("FEBlockFromScratch",
                         fe_block_from_scratch,
                         "FE block Jacobi: residual of the blocks from the scratch array");
+      prm.add_parameter("FEBlockHangingLevels",
+                        fe_block_hanging_levels,
+                        "FE block Jacobi also on levels with hanging nodes");
+      prm.add_parameter("FEBlockHangingCorrection",
+                        fe_block_hanging_correction,
+                        "FE block Jacobi on hanging levels: finer neighbors in the surrogate");
 
       prm.add_parameter(
         "FEOverlapSplit",
@@ -339,7 +361,8 @@ struct SolverSettingsExtruded
     line("Momentum rhs norm interval:", str(momentum_rhs_norm_interval));
     line("Initial guess diagnostic interval:", str(initial_guess_diagnostic_interval));
     line("Extrapolation diagnostic interval/window:",
-         str(extrapolation_diagnostic_interval) + " / " + str(extrapolation_diagnostic_window));
+         str(extrapolation_diagnostic_interval) + " / " + str(extrapolation_diagnostic_window) +
+           " / dump " + str(extrapolation_diagnostic_dump_interval));
     line("RT shared memory:", str(rt_shared_memory));
     line("Chebyshev kind DG / FE:", chebyshev_kind_dg + " / " + chebyshev_kind_fe);
     line("Chebyshev degree DG (0 = default):", str(chebyshev_degree_dg));
@@ -352,6 +375,8 @@ struct SolverSettingsExtruded
     line("DG block iterations:", str(dg_block_iterations));
     line("FE smoother preconditioner:", fe_smoother_preconditioner);
     line("FE block from scratch:", str(fe_block_from_scratch));
+    line("FE block hanging levels / correction:",
+         str(fe_block_hanging_levels) + " / " + str(fe_block_hanging_correction));
     line("FE overlap split:", str(fe_overlap_split));
     line("FE MPI progress interval:", str(fe_mpi_progress_interval));
     line("FE loop order numbering:", str(fe_loop_order_numbering));

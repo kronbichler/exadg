@@ -377,6 +377,7 @@ private:
 
   unsigned int                            extrap_diag_interval = 0;
   unsigned int                            extrap_diag_window   = 100;
+  unsigned int                            extrap_diag_dump_interval = 0;
   unsigned int                            extrap_diag_n_samples = 0;
   unsigned int                            extrap_diag_first_step = 0;
   std::vector<std::vector<unsigned long>> extrap_diag_histograms;

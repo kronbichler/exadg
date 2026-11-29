@@ -66,6 +66,44 @@ FE degree 2, double, 264 cells, 2909 DoFs
   Chebyshev degree 4 step                       : OK
   Chebyshev degree 4 vmult_with_residual        : OK
   Chebyshev degree 4 last residual norm         : OK
+  block inverse set up                          : OK
+  blocks: unknowns not in exactly one block     : 0
+  block inverse symmetric                       : OK
+  block inverse positive                        : OK
+  Chebyshev block 1st kind degree 1 vmult       : OK
+  Chebyshev block 1st kind degree 1 step        : OK
+  Chebyshev block 1st kind degree 2 vmult       : OK
+  Chebyshev block 1st kind degree 2 step        : OK
+  Chebyshev block 1st kind degree 4 vmult       : OK
+  Chebyshev block 1st kind degree 4 step        : OK
+  Chebyshev block 4th kind degree 1 vmult       : OK
+  Chebyshev block 4th kind degree 1 step        : OK
+  Chebyshev block 4th kind degree 2 vmult       : OK
+  Chebyshev block 4th kind degree 2 step        : OK
+  Chebyshev block 4th kind degree 4 vmult       : OK
+  Chebyshev block 4th kind degree 4 step        : OK
+  vectorized block inverse set up               : OK
+  vectorized vs. basic block inverse            : OK
+  vectorized block inverse symmetric            : OK
+  vectorized block inverse positive             : OK
+  Chebyshev embedded block 1st kind degree 1 vmult: OK
+  Chebyshev embedded block 1st kind degree 1 step: OK
+  Chebyshev embedded block 1st kind degree 1 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 2 vmult: OK
+  Chebyshev embedded block 1st kind degree 2 step: OK
+  Chebyshev embedded block 1st kind degree 2 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 4 vmult: OK
+  Chebyshev embedded block 1st kind degree 4 step: OK
+  Chebyshev embedded block 1st kind degree 4 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 1 vmult: OK
+  Chebyshev embedded block 4th kind degree 1 step: OK
+  Chebyshev embedded block 4th kind degree 1 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 2 vmult: OK
+  Chebyshev embedded block 4th kind degree 2 step: OK
+  Chebyshev embedded block 4th kind degree 2 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 4 vmult: OK
+  Chebyshev embedded block 4th kind degree 4 step: OK
+  Chebyshev embedded block 4th kind degree 4 last residual norm: OK
 
 FE degree 2, float, 264 cells, 2909 DoFs
   has hanging nodes                             : 1
@@ -89,6 +127,44 @@ FE degree 2, float, 264 cells, 2909 DoFs
   Chebyshev degree 4 step                       : OK
   Chebyshev degree 4 vmult_with_residual        : OK
   Chebyshev degree 4 last residual norm         : OK
+  block inverse set up                          : OK
+  blocks: unknowns not in exactly one block     : 0
+  block inverse symmetric                       : OK
+  block inverse positive                        : OK
+  Chebyshev block 1st kind degree 1 vmult       : OK
+  Chebyshev block 1st kind degree 1 step        : OK
+  Chebyshev block 1st kind degree 2 vmult       : OK
+  Chebyshev block 1st kind degree 2 step        : OK
+  Chebyshev block 1st kind degree 4 vmult       : OK
+  Chebyshev block 1st kind degree 4 step        : OK
+  Chebyshev block 4th kind degree 1 vmult       : OK
+  Chebyshev block 4th kind degree 1 step        : OK
+  Chebyshev block 4th kind degree 2 vmult       : OK
+  Chebyshev block 4th kind degree 2 step        : OK
+  Chebyshev block 4th kind degree 4 vmult       : OK
+  Chebyshev block 4th kind degree 4 step        : OK
+  vectorized block inverse set up               : OK
+  vectorized vs. basic block inverse            : OK
+  vectorized block inverse symmetric            : OK
+  vectorized block inverse positive             : OK
+  Chebyshev embedded block 1st kind degree 1 vmult: OK
+  Chebyshev embedded block 1st kind degree 1 step: OK
+  Chebyshev embedded block 1st kind degree 1 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 2 vmult: OK
+  Chebyshev embedded block 1st kind degree 2 step: OK
+  Chebyshev embedded block 1st kind degree 2 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 4 vmult: OK
+  Chebyshev embedded block 1st kind degree 4 step: OK
+  Chebyshev embedded block 1st kind degree 4 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 1 vmult: OK
+  Chebyshev embedded block 4th kind degree 1 step: OK
+  Chebyshev embedded block 4th kind degree 1 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 2 vmult: OK
+  Chebyshev embedded block 4th kind degree 2 step: OK
+  Chebyshev embedded block 4th kind degree 2 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 4 vmult: OK
+  Chebyshev embedded block 4th kind degree 4 step: OK
+  Chebyshev embedded block 4th kind degree 4 last residual norm: OK
 
 FE degree 3, double, 264 cells, 8910 DoFs
   has hanging nodes                             : 1
@@ -112,6 +188,44 @@ FE degree 3, double, 264 cells, 8910 DoFs
   Chebyshev degree 4 step                       : OK
   Chebyshev degree 4 vmult_with_residual        : OK
   Chebyshev degree 4 last residual norm         : OK
+  block inverse set up                          : OK
+  blocks: unknowns not in exactly one block     : 0
+  block inverse symmetric                       : OK
+  block inverse positive                        : OK
+  Chebyshev block 1st kind degree 1 vmult       : OK
+  Chebyshev block 1st kind degree 1 step        : OK
+  Chebyshev block 1st kind degree 2 vmult       : OK
+  Chebyshev block 1st kind degree 2 step        : OK
+  Chebyshev block 1st kind degree 4 vmult       : OK
+  Chebyshev block 1st kind degree 4 step        : OK
+  Chebyshev block 4th kind degree 1 vmult       : OK
+  Chebyshev block 4th kind degree 1 step        : OK
+  Chebyshev block 4th kind degree 2 vmult       : OK
+  Chebyshev block 4th kind degree 2 step        : OK
+  Chebyshev block 4th kind degree 4 vmult       : OK
+  Chebyshev block 4th kind degree 4 step        : OK
+  vectorized block inverse set up               : OK
+  vectorized vs. basic block inverse            : OK
+  vectorized block inverse symmetric            : OK
+  vectorized block inverse positive             : OK
+  Chebyshev embedded block 1st kind degree 1 vmult: OK
+  Chebyshev embedded block 1st kind degree 1 step: OK
+  Chebyshev embedded block 1st kind degree 1 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 2 vmult: OK
+  Chebyshev embedded block 1st kind degree 2 step: OK
+  Chebyshev embedded block 1st kind degree 2 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 4 vmult: OK
+  Chebyshev embedded block 1st kind degree 4 step: OK
+  Chebyshev embedded block 1st kind degree 4 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 1 vmult: OK
+  Chebyshev embedded block 4th kind degree 1 step: OK
+  Chebyshev embedded block 4th kind degree 1 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 2 vmult: OK
+  Chebyshev embedded block 4th kind degree 2 step: OK
+  Chebyshev embedded block 4th kind degree 2 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 4 vmult: OK
+  Chebyshev embedded block 4th kind degree 4 step: OK
+  Chebyshev embedded block 4th kind degree 4 last residual norm: OK
 
 FE degree 3, float, 264 cells, 8910 DoFs
   has hanging nodes                             : 1
@@ -135,6 +249,44 @@ FE degree 3, float, 264 cells, 8910 DoFs
   Chebyshev degree 4 step                       : OK
   Chebyshev degree 4 vmult_with_residual        : OK
   Chebyshev degree 4 last residual norm         : OK
+  block inverse set up                          : OK
+  blocks: unknowns not in exactly one block     : 0
+  block inverse symmetric                       : OK
+  block inverse positive                        : OK
+  Chebyshev block 1st kind degree 1 vmult       : OK
+  Chebyshev block 1st kind degree 1 step        : OK
+  Chebyshev block 1st kind degree 2 vmult       : OK
+  Chebyshev block 1st kind degree 2 step        : OK
+  Chebyshev block 1st kind degree 4 vmult       : OK
+  Chebyshev block 1st kind degree 4 step        : OK
+  Chebyshev block 4th kind degree 1 vmult       : OK
+  Chebyshev block 4th kind degree 1 step        : OK
+  Chebyshev block 4th kind degree 2 vmult       : OK
+  Chebyshev block 4th kind degree 2 step        : OK
+  Chebyshev block 4th kind degree 4 vmult       : OK
+  Chebyshev block 4th kind degree 4 step        : OK
+  vectorized block inverse set up               : OK
+  vectorized vs. basic block inverse            : OK
+  vectorized block inverse symmetric            : OK
+  vectorized block inverse positive             : OK
+  Chebyshev embedded block 1st kind degree 1 vmult: OK
+  Chebyshev embedded block 1st kind degree 1 step: OK
+  Chebyshev embedded block 1st kind degree 1 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 2 vmult: OK
+  Chebyshev embedded block 1st kind degree 2 step: OK
+  Chebyshev embedded block 1st kind degree 2 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 4 vmult: OK
+  Chebyshev embedded block 1st kind degree 4 step: OK
+  Chebyshev embedded block 1st kind degree 4 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 1 vmult: OK
+  Chebyshev embedded block 4th kind degree 1 step: OK
+  Chebyshev embedded block 4th kind degree 1 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 2 vmult: OK
+  Chebyshev embedded block 4th kind degree 2 step: OK
+  Chebyshev embedded block 4th kind degree 2 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 4 vmult: OK
+  Chebyshev embedded block 4th kind degree 4 step: OK
+  Chebyshev embedded block 4th kind degree 4 last residual norm: OK
 
 FE degree 4, double, 264 cells, 20043 DoFs
   has hanging nodes                             : 1
@@ -158,6 +310,44 @@ FE degree 4, double, 264 cells, 20043 DoFs
   Chebyshev degree 4 step                       : OK
   Chebyshev degree 4 vmult_with_residual        : OK
   Chebyshev degree 4 last residual norm         : OK
+  block inverse set up                          : OK
+  blocks: unknowns not in exactly one block     : 0
+  block inverse symmetric                       : OK
+  block inverse positive                        : OK
+  Chebyshev block 1st kind degree 1 vmult       : OK
+  Chebyshev block 1st kind degree 1 step        : OK
+  Chebyshev block 1st kind degree 2 vmult       : OK
+  Chebyshev block 1st kind degree 2 step        : OK
+  Chebyshev block 1st kind degree 4 vmult       : OK
+  Chebyshev block 1st kind degree 4 step        : OK
+  Chebyshev block 4th kind degree 1 vmult       : OK
+  Chebyshev block 4th kind degree 1 step        : OK
+  Chebyshev block 4th kind degree 2 vmult       : OK
+  Chebyshev block 4th kind degree 2 step        : OK
+  Chebyshev block 4th kind degree 4 vmult       : OK
+  Chebyshev block 4th kind degree 4 step        : OK
+  vectorized block inverse set up               : OK
+  vectorized vs. basic block inverse            : OK
+  vectorized block inverse symmetric            : OK
+  vectorized block inverse positive             : OK
+  Chebyshev embedded block 1st kind degree 1 vmult: OK
+  Chebyshev embedded block 1st kind degree 1 step: OK
+  Chebyshev embedded block 1st kind degree 1 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 2 vmult: OK
+  Chebyshev embedded block 1st kind degree 2 step: OK
+  Chebyshev embedded block 1st kind degree 2 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 4 vmult: OK
+  Chebyshev embedded block 1st kind degree 4 step: OK
+  Chebyshev embedded block 1st kind degree 4 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 1 vmult: OK
+  Chebyshev embedded block 4th kind degree 1 step: OK
+  Chebyshev embedded block 4th kind degree 1 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 2 vmult: OK
+  Chebyshev embedded block 4th kind degree 2 step: OK
+  Chebyshev embedded block 4th kind degree 2 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 4 vmult: OK
+  Chebyshev embedded block 4th kind degree 4 step: OK
+  Chebyshev embedded block 4th kind degree 4 last residual norm: OK
 
 FE degree 4, float, 264 cells, 20043 DoFs
   has hanging nodes                             : 1
@@ -181,4 +371,42 @@ FE degree 4, float, 264 cells, 20043 DoFs
   Chebyshev degree 4 step                       : OK
   Chebyshev degree 4 vmult_with_residual        : OK
   Chebyshev degree 4 last residual norm         : OK
+  block inverse set up                          : OK
+  blocks: unknowns not in exactly one block     : 0
+  block inverse symmetric                       : OK
+  block inverse positive                        : OK
+  Chebyshev block 1st kind degree 1 vmult       : OK
+  Chebyshev block 1st kind degree 1 step        : OK
+  Chebyshev block 1st kind degree 2 vmult       : OK
+  Chebyshev block 1st kind degree 2 step        : OK
+  Chebyshev block 1st kind degree 4 vmult       : OK
+  Chebyshev block 1st kind degree 4 step        : OK
+  Chebyshev block 4th kind degree 1 vmult       : OK
+  Chebyshev block 4th kind degree 1 step        : OK
+  Chebyshev block 4th kind degree 2 vmult       : OK
+  Chebyshev block 4th kind degree 2 step        : OK
+  Chebyshev block 4th kind degree 4 vmult       : OK
+  Chebyshev block 4th kind degree 4 step        : OK
+  vectorized block inverse set up               : OK
+  vectorized vs. basic block inverse            : OK
+  vectorized block inverse symmetric            : OK
+  vectorized block inverse positive             : OK
+  Chebyshev embedded block 1st kind degree 1 vmult: OK
+  Chebyshev embedded block 1st kind degree 1 step: OK
+  Chebyshev embedded block 1st kind degree 1 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 2 vmult: OK
+  Chebyshev embedded block 1st kind degree 2 step: OK
+  Chebyshev embedded block 1st kind degree 2 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 4 vmult: OK
+  Chebyshev embedded block 1st kind degree 4 step: OK
+  Chebyshev embedded block 1st kind degree 4 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 1 vmult: OK
+  Chebyshev embedded block 4th kind degree 1 step: OK
+  Chebyshev embedded block 4th kind degree 1 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 2 vmult: OK
+  Chebyshev embedded block 4th kind degree 2 step: OK
+  Chebyshev embedded block 4th kind degree 2 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 4 vmult: OK
+  Chebyshev embedded block 4th kind degree 4 step: OK
+  Chebyshev embedded block 4th kind degree 4 last residual norm: OK
 
