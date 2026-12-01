@@ -633,8 +633,17 @@ renumber_dofs_in_cell_loop_order(dealii::DoFHandler<dim> &                 dof_h
       {
         is_surface = true;
         if(owned.is_element(entities[f].first))
-          for(unsigned int i = 0; i < entities[f].second; ++i)
-            is_remote[owned.index_within_set(entities[f].first + i)] = 1;
+        {
+          // the DoFs of an entity are contiguous and owned together, and
+          // the locally owned DoFs are one contiguous range; the loop bound
+          // also tells the compiler that the writes stay within is_remote
+          const std::size_t begin = owned.index_within_set(entities[f].first);
+          const std::size_t end =
+            std::min<std::size_t>(begin + entities[f].second, is_remote.size());
+          AssertThrow(end == begin + entities[f].second, dealii::ExcInternalError());
+          for(std::size_t i = begin; i < end; ++i)
+            is_remote[i] = 1;
+        }
       }
     }
     for(const auto & entity : entities)

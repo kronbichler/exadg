@@ -95,7 +95,9 @@ struct LaneShiftAVX512
 {
   static_assert(L * sizeof(Number) == 64);
   static constexpr int Px = 4, Pz = L / Px;
-  using V     = std::conditional_t<std::is_same_v<Number, float>, __m512, __m512d>;
+  // __m512 or __m512d, taken from VectorizedArray rather than passed as a
+  // template argument, which drops the vector attributes (gcc warns)
+  using V     = decltype(VectorizedArray<Number, L>::data);
   using Index = std::conditional_t<std::is_same_v<Number, float>, int, long long>;
   using Mask  = std::conditional_t<std::is_same_v<Number, float>, __mmask16, __mmask8>;
 
