@@ -220,6 +220,31 @@ public:
 
     all_indices_unconstrained.resize(fine_dof_indices.size() / n_lanes, 0);
 
+    // with the patch layout (see LaplaceOperatorFE::setup_patch_layout()),
+    // the loop runs over the patch batches of the fine level; the coarse level
+    // either has the same patch batches or is accessed lane by lane through
+    // its MatrixFree cell batches
+    AssertThrow(!operator_coarse.uses_patch_layout() || operator_fine.uses_patch_layout(),
+                ExcMessage("The patch layout on the coarse level needs it on the fine level"));
+    if(operator_fine.uses_patch_layout() && !operator_coarse.uses_patch_layout())
+    {
+      const auto &                                mf_coarse = operator_coarse.get_matrix_free();
+      std::map<std::pair<int, int>, unsigned int> coarse_position;
+      for(unsigned int cell = 0; cell < mf_coarse.n_cell_batches(); ++cell)
+        for(unsigned int v = 0; v < mf_coarse.n_active_entries_per_cell_batch(cell); ++v)
+        {
+          const auto it                               = mf_coarse.get_cell_iterator(cell, v);
+          coarse_position[{it->level(), it->index()}] = cell * n_lanes + v;
+        }
+      coarse_cells.resize(operator_fine.n_cell_batches() * n_lanes);
+      for(unsigned int cell = 0; cell < operator_fine.n_cell_batches(); ++cell)
+        for(unsigned int v = 0; v < n_lanes; ++v)
+        {
+          const auto it                    = operator_fine.get_cell_iterator(cell, v);
+          coarse_cells[cell * n_lanes + v] = coarse_position.at({it->level(), it->index()});
+        }
+    }
+
     std::vector<Polynomials::Polynomial<double>> poly_coarse =
       Polynomials::generate_complete_Lagrange_basis(
         QGaussLobatto<1>(degree_coarse + 1).get_points());
@@ -240,10 +265,10 @@ public:
   void
   prolongate_and_add(VectorType & dst, const VectorType & src) const override
   {
-    src.update_ghost_values();
+    operator_coarse.update_ghost_values(src);
 
     const unsigned int size_fine      = prolongation_matrix.n();
-    const unsigned int n_cell_batches = operator_fine.get_matrix_free().n_cell_batches();
+    const unsigned int n_cell_batches = operator_fine.n_cell_batches();
     for(unsigned int cell = 0; cell < n_cell_batches; ++cell)
     {
       if(size_fine == 2)
@@ -268,7 +293,7 @@ public:
                                " not instantiated"));
     }
 
-    src.zero_out_ghost_values();
+    operator_coarse.zero_out_ghost_values(src);
   }
 
   /**
@@ -340,6 +365,10 @@ private:
   FullMatrix<Number>                     prolongation_matrix;
   AlignedVector<Number>                  prolongation_matrix_data;
 
+  // with the patch layout on the fine level only: the cell of the coarse
+  // level (cell batch * n_lanes + lane) of each lane of the patch batches
+  std::vector<unsigned int> coarse_cells;
+
   // Restriction of a vector src (residual == false) or of the residual *rhs - A src
   // with 'A src' evaluated within the same loop (residual == true), and summed into dst
   template<bool residual>
@@ -347,7 +376,7 @@ private:
   restrict_cells(VectorType & dst, const VectorType & src, const VectorType * rhs) const
   {
     const unsigned int size_fine      = prolongation_matrix.n();
-    const unsigned int n_cell_batches = operator_fine.get_matrix_free().n_cell_batches();
+    const unsigned int n_cell_batches = operator_fine.n_cell_batches();
     for(unsigned int cell = 0; cell < n_cell_batches; ++cell)
     {
       if(size_fine == 2)
@@ -372,7 +401,7 @@ private:
                                " not instantiated"));
     }
 
-    dst.compress(VectorOperation::add);
+    operator_coarse.compress_add(dst);
   }
 
   template<int size_fine>
@@ -385,7 +414,22 @@ private:
     AssertDimension(prolongation_matrix.m(), size_coarse);
     VectorizedArray<Number> tmp[Utilities::pow(size_fine, dim)];
 
-    operator_coarse.template read_dof_values<size_coarse - 1>(cell, src, tmp);
+    if(coarse_cells.empty())
+      operator_coarse.template read_dof_values<size_coarse - 1>(cell, src, tmp);
+    else
+    {
+      Number values[Utilities::pow(size_coarse, dim)];
+      for(unsigned int v = 0; v < n_lanes; ++v)
+      {
+        const unsigned int c = coarse_cells[cell * n_lanes + v];
+        operator_coarse.template read_dof_values_compressed<size_coarse - 1>(src,
+                                                                             c / n_lanes,
+                                                                             c % n_lanes,
+                                                                             values);
+        for(unsigned int i = 0; i < Utilities::pow(size_coarse, dim); ++i)
+          tmp[i][v] = values[i];
+      }
+    }
     dealii::internal::FEEvaluationImplBasisChange<dealii::internal::evaluate_general,
                                                   dealii::internal::EvaluatorQuantity::value,
                                                   dim,
@@ -395,8 +439,11 @@ private:
                                                                          tmp,
                                                                          tmp);
 
-    operator_fine.template distribute_local_to_global_compressed<size_fine - 1, size_fine, 1>(
-      dst, fine_dof_indices, all_indices_unconstrained, cell, {}, true, tmp);
+    if(operator_fine.uses_patch_layout())
+      operator_fine.template distribute_local_to_global_owned<size_fine - 1>(cell, tmp, dst);
+    else
+      operator_fine.template distribute_local_to_global_compressed<size_fine - 1, size_fine, 1>(
+        dst, fine_dof_indices, all_indices_unconstrained, cell, {}, true, tmp);
   }
 
   template<int size_fine, bool residual>
@@ -411,8 +458,11 @@ private:
     constexpr unsigned int  dofs_per_cell = Utilities::pow(size_fine, dim);
     VectorizedArray<Number> tmp[dofs_per_cell];
 
-    operator_fine.template read_dof_values_compressed<size_fine - 1, size_fine, 1>(
-      residual ? *rhs : src, fine_dof_indices, all_indices_unconstrained, cell, {}, true, tmp);
+    if(operator_fine.uses_patch_layout())
+      operator_fine.template read_dof_values_owned<size_fine - 1>(cell, residual ? *rhs : src, tmp);
+    else
+      operator_fine.template read_dof_values_compressed<size_fine - 1, size_fine, 1>(
+        residual ? *rhs : src, fine_dof_indices, all_indices_unconstrained, cell, {}, true, tmp);
     if constexpr(residual)
     {
       // The operator is applied without the transpose of the hanging-node
@@ -434,7 +484,22 @@ private:
                                                                           false,
                                                                           tmp,
                                                                           tmp);
-    operator_coarse.template distribute_local_to_global<size_coarse - 1>(cell, tmp, dst);
+    if(coarse_cells.empty())
+      operator_coarse.template distribute_local_to_global<size_coarse - 1>(cell, tmp, dst);
+    else
+    {
+      Number values[Utilities::pow(size_coarse, dim)];
+      for(unsigned int v = 0; v < n_lanes; ++v)
+      {
+        for(unsigned int i = 0; i < Utilities::pow(size_coarse, dim); ++i)
+          values[i] = tmp[i][v];
+        const unsigned int c = coarse_cells[cell * n_lanes + v];
+        operator_coarse.template distribute_local_to_global_compressed<size_coarse - 1>(dst,
+                                                                                        c / n_lanes,
+                                                                                        c % n_lanes,
+                                                                                        values);
+      }
+    }
   }
 };
 
@@ -1820,9 +1885,9 @@ public:
                                   level_constraints[level],
                                   cell_vectorization_category,
                                   dealii::QGauss<1>(dof_h.get_fe().degree + 1));
-      // before the transfer, which takes the layout of the fine level
-      if(level == max_level)
-        setup_patch_layout(false);
+      // before the transfer, which takes the layout of the fine level; on
+      // the p-levels of the fine mesh with the polynomial transfer below
+      setup_patch_layout(level, level >= coarse_triangulations.size());
 
       // initialize transfer operator
       if(level >= coarse_triangulations.size())
@@ -1984,9 +2049,20 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
                                 level < max_level ? manual_vectorization_category :
                                                     cell_vectorization_category,
                                 dealii::QGauss<1>(dof_h.get_fe().degree + 1));
-      // before the transfer, which takes the layout of the fine level
-      if(level == max_level)
-        setup_patch_layout(n_final_geometric_levels > 0);
+      // before the transfer, which takes the layout of the fine level: on
+      // the finest level and on the levels connected to it by polynomial
+      // transfers, unless the transfer below is the one of deal.II
+      {
+        const auto transfer_kind = [&](const unsigned int fine_level) {
+          return fine_level <= max_level - n_final_geometric_levels - fe_hierarchy.max_level() ?
+                   0 :
+                   (fine_level <= max_level - n_final_geometric_levels ? 1 : 2);
+        };
+        bool allowed = level > 0 && transfer_kind(level) != 0;
+        for(unsigned int l = level + 1; l <= max_level; ++l)
+          allowed = allowed && transfer_kind(l) == 1;
+        setup_patch_layout(level, allowed);
+      }
 
       // initialize transfer operator
       if(level > 0)
@@ -2070,20 +2146,22 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
     reinit_smoothers_and_dg(mapping_fine, dof_handler, ip_factor, cell_vectorization_category);
   }
 
-  // Switch the finest FE level to the x-z patch layout with
-  // SolverSettingsExtruded::fe_patch_layout, see fe_patch_integration_plan.md;
-  // only supported with the geometric transfer to the next coarser level
+  // Switch an FE level to the x-z patch layout with
+  // SolverSettingsExtruded::fe_patch_layout, see fe_patch_integration_plan.md:
+  // on the finest level and the levels below it connected by polynomial
+  // transfers ('allowed'), if the mesh and its partition support it
   void
-  setup_patch_layout(const bool geometric_transfer_below)
+  setup_patch_layout(const unsigned int level, const bool allowed)
   {
-    if(!settings.fe_patch_layout)
+    if(!settings.fe_patch_layout || (!allowed && level < max_level))
       return;
-    std::string message = "needs a geometric transfer below the finest level";
+    std::string message = "the transfers to the levels around are not supported";
     const bool  success =
-      geometric_transfer_below &&
-      mg_matrices[max_level].setup_patch_layout(level_constraints[max_level], message);
+      allowed && mg_matrices[level].setup_patch_layout(level_constraints[level], message);
     if(not this->is_test && Utilities::MPI::this_mpi_process(MPI_COMM_WORLD) == 0)
-      std::cout << "Pressure MG FE level " << max_level << ": x-z patch layout "
+      std::cout << "Pressure MG FE level " << level << " (degree "
+                << mg_matrices[level].get_matrix_free().get_dof_handler().get_fe().degree
+                << "): x-z patch layout "
                 << (success ? "enabled" :
                               "not supported (" + message + "), using the default operator")
                 << std::endl;

@@ -35,7 +35,7 @@
 
 #include <exadg/incompressible_navier_stokes/spatial_discretization/operators/extruded_mapping_info.h>
 
-#ifdef __AVX512F__
+#if defined(__AVX512F__) || defined(__AVX2__)
 #  include <immintrin.h>
 #endif
 
@@ -78,42 +78,190 @@ static_for(const F & f)
   (std::make_integer_sequence<int, N>());
 }
 
-#ifdef __AVX512F__
-// AVX-512 permutes of VectorizedArray<Number>::data
-template<typename Number>
-struct Simd;
+// Shifts of the lanes of a patch batch, lane = Px pz + px with Px = 4 and
+// Pz = L / 4, on VectorizedArray<Number>::data: for the read,
+//   shift_x(a, b)[l] = (px > 0 ? a[l - 1] : b[l + Px - 1]),
+//   shift_z(a, b)[l] = (pz > 0 ? a[l - Px] : b[l + (Pz - 1) Px]),
+// i.e., the values of the lower neighbor in x or z from the own batch a and
+// the neighbor batch b, and for the write the transpose of one part of it,
+//   contribution<sxi, szi, dx, dz>(v)[l] = v[(pz + szi - Pz dz) Px + px + sxi - Px dx]
+// if that lane exists and zero otherwise.
+template<typename Number, int L>
+struct LaneShift;
 
-template<>
-struct Simd<float>
+#ifdef __AVX512F__
+template<typename Number, int L>
+struct LaneShiftAVX512
 {
-  using V    = __m512;
-  using Mask = __mmask16;
+  static_assert(L * sizeof(Number) == 64);
+  static constexpr int Px = 4, Pz = L / Px;
+  using V     = std::conditional_t<std::is_same_v<Number, float>, __m512, __m512d>;
+  using Index = std::conditional_t<std::is_same_v<Number, float>, int, long long>;
+  using Mask  = std::conditional_t<std::is_same_v<Number, float>, __mmask16, __mmask8>;
+
   static V
-  permute_z(const Mask m, const V a, const __m512i i)
+  permute2(const V a, const Index * index, const V b)
   {
-    return _mm512_maskz_permutexvar_ps(m, i, a);
+    const __m512i i = _mm512_loadu_si512(index);
+    if constexpr(std::is_same_v<Number, float>)
+      return _mm512_permutex2var_ps(a, i, b);
+    else
+      return _mm512_permutex2var_pd(a, i, b);
   }
+
+  static constexpr std::array<Index, L> index_x = []() {
+    std::array<Index, L> a{};
+    for(int l = 0; l < L; ++l)
+      a[l] = l % Px > 0 ? l - 1 : L + l + Px - 1;
+    return a;
+  }();
+  static constexpr std::array<Index, L> index_z = []() {
+    std::array<Index, L> a{};
+    for(int l = 0; l < L; ++l)
+      a[l] = l / Px > 0 ? l - Px : L + l + (Pz - 1) * Px;
+    return a;
+  }();
+
   static V
-  permute2(const V a, const __m512i i, const V b)
+  shift_x(const V a, const V b)
   {
-    return _mm512_permutex2var_ps(a, i, b);
+    return permute2(a, index_x.data(), b);
+  }
+
+  static V
+  shift_z(const V a, const V b)
+  {
+    return permute2(a, index_z.data(), b);
+  }
+
+  template<int sxi, int szi, int dx, int dz>
+  static V
+  contribution(const V v)
+  {
+    static constexpr auto index = []() {
+      std::pair<std::array<Index, L>, unsigned int> r{};
+      for(int l = 0; l < L; ++l)
+      {
+        const int  sx = l % Px + sxi - Px * dx, sz = l / Px + szi - Pz * dz;
+        const bool valid = sx >= 0 && sx < Px && sz >= 0 && sz < Pz;
+        r.first[l]       = valid ? sz * Px + sx : 0;
+        r.second |= (valid ? 1u : 0u) << l;
+      }
+      return r;
+    }();
+    const __m512i i = _mm512_loadu_si512(index.first.data());
+    if constexpr(std::is_same_v<Number, float>)
+      return _mm512_maskz_permutexvar_ps(Mask(index.second), i, v);
+    else
+      return _mm512_maskz_permutexvar_pd(Mask(index.second), i, v);
   }
 };
 
 template<>
-struct Simd<double>
+struct LaneShift<float, 16> : LaneShiftAVX512<float, 16>
 {
-  using V    = __m512d;
-  using Mask = __mmask8;
+};
+
+template<>
+struct LaneShift<double, 8> : LaneShiftAVX512<double, 8>
+{
+};
+#endif
+
+#ifdef __AVX2__
+// AVX2, float: patches of 4 x 2 cells; the shifts in x stay within the
+// 128-bit halves (alignr), the ones in z swap the halves (permute2f128)
+template<>
+struct LaneShift<float, 8>
+{
+  using V = __m256;
+
+  template<int bytes>
   static V
-  permute_z(const Mask m, const V a, const __m512i i)
+  alignr(const V high, const V low)
   {
-    return _mm512_maskz_permutexvar_pd(m, i, a);
+    return _mm256_castsi256_ps(
+      _mm256_alignr_epi8(_mm256_castps_si256(high), _mm256_castps_si256(low), bytes));
   }
+
+  // per half [b3, a0, a1, a2]
   static V
-  permute2(const V a, const __m512i i, const V b)
+  shift_x(const V a, const V b)
   {
-    return _mm512_permutex2var_pd(a, i, b);
+    return alignr<12>(a, b);
+  }
+
+  // [b.hi, a.lo]
+  static V
+  shift_z(const V a, const V b)
+  {
+    return _mm256_permute2f128_ps(a, b, 0x03);
+  }
+
+  template<int sxi, int szi, int dx, int dz>
+  static V
+  contribution(const V v)
+  {
+    const V zero = _mm256_setzero_ps();
+    V       r    = v;
+    if constexpr(sxi == 1 && dx == 0)
+      r = alignr<4>(zero, r); // per half [v1, v2, v3, 0]
+    else if constexpr(sxi == 1 && dx == 1)
+      r = alignr<4>(r, zero); // per half [0, 0, 0, v0]
+    else
+      static_assert(sxi == 0 && dx == 0);
+    if constexpr(szi == 1 && dz == 0)
+      r = _mm256_permute2f128_ps(r, r, 0x81); // [v.hi, 0]
+    else if constexpr(szi == 1 && dz == 1)
+      r = _mm256_permute2f128_ps(r, r, 0x08); // [0, v.lo]
+    else if constexpr(szi == 0 && dz == 1)
+      r = zero; // no source lane
+    return r;
+  }
+};
+
+// AVX2, double: patches of 4 x 1 cells; the neighbor in z is the same lane
+// of the neighbor batch
+template<>
+struct LaneShift<double, 4>
+{
+  using V = __m256d;
+
+  // [b3, a0, a1, a2]
+  static V
+  shift_x(const V a, const V b)
+  {
+    const V t = _mm256_permute2f128_pd(b, a, 0x21); // [b2, b3, a0, a1]
+    return _mm256_shuffle_pd(t, a, 0x5);
+  }
+
+  static V
+  shift_z(const V, const V b)
+  {
+    return b;
+  }
+
+  template<int sxi, int szi, int dx, int dz>
+  static V
+  contribution(const V v)
+  {
+    V r = v;
+    if constexpr(sxi == 1 && dx == 0)
+    {
+      const V t = _mm256_permute2f128_pd(r, r, 0x81); // [v2, v3, 0, 0]
+      r         = _mm256_shuffle_pd(r, t, 0x5);       // [v1, v2, v3, 0]
+    }
+    else if constexpr(sxi == 1 && dx == 1)
+    {
+      const V t = _mm256_permute2f128_pd(r, r, 0x08);             // [0, 0, v0, v1]
+      r         = _mm256_shuffle_pd(_mm256_setzero_pd(), t, 0x0); // [0, 0, 0, v0]
+    }
+    else
+      static_assert(sxi == 0 && dx == 0);
+    // with Pz = 1, only the same lane (szi == dz) exists in z
+    if constexpr(szi != dz)
+      r = _mm256_setzero_pd();
+    return r;
   }
 };
 #endif
@@ -127,7 +275,8 @@ struct Simd<double>
  * benchmarks/laplace_fe_parts/bench_xzpatch.cc.
  *
  * A patch batch holds Px x Pz cells (Px = 4 in x, Pz = 4 for float and 2
- * for double with AVX-512) of one row of cells in y, lane = Px pz + px, on
+ * for double with AVX-512, Pz = 2 for float and 1 for double with AVX2) of
+ * one row of cells in y, lane = Px pz + px, on
  * the global grid of patches. The locally owned cells must form complete
  * patches. Each cell owns the box of its nodes 1..k in x and z and 1..k in
  * y (0..k in the bottom row at the wall); the process of the cell owns these
@@ -154,8 +303,12 @@ public:
   using VectorType                      = LinearAlgebra::distributed::Vector<Number>;
   using VA                              = VectorizedArray<Number>;
   static constexpr unsigned int n_lanes = VA::size();
-#ifdef __AVX512F__
-  static constexpr bool supported = dim == 3 && (n_lanes == 16 || n_lanes == 8);
+  // the lane shifts are implemented for AVX-512 and AVX2
+#if defined(__AVX512F__)
+  static constexpr bool supported =
+    dim == 3 && (n_lanes * sizeof(Number) == 64 || n_lanes * sizeof(Number) == 32);
+#elif defined(__AVX2__)
+  static constexpr bool supported = dim == 3 && n_lanes * sizeof(Number) == 32;
 #else
   static constexpr bool supported = false;
 #endif
@@ -182,7 +335,7 @@ public:
       (void)constraints;
       (void)factor_mass_in;
       (void)factor_laplace_in;
-      message = "needs dim = 3 and AVX-512";
+      message = "needs dim = 3 and AVX-512 or AVX2";
       return false;
     }
     else
@@ -542,13 +695,10 @@ private:
   void
   read_fast(const Number * src, const Batch & b, VA * values) const
   {
-#ifdef __AVX512F__
-    using S                     = PatchInternal::Simd<Number>;
+    using S                     = PatchInternal::LaneShift<Number, n_lanes>;
     constexpr bool bottom       = rt == 0;
     constexpr bool below_bottom = rt == 1;
     constexpr int  n1           = k + 1;
-    const __m512i  ix           = _mm512_load_si512(index_x.data());
-    const __m512i  iz           = _mm512_load_si512(index_z.data());
     const Number * ptr[8];
     for(unsigned int nb = 0; nb < 8; ++nb)
       ptr[nb] = src + b.vec[nb];
@@ -578,7 +728,7 @@ private:
             {
               VA bx;
               bx.load(xm + o);
-              vrow[i0].data = S::permute2(a.data, ix, bx.data);
+              vrow[i0].data = S::shift_x(a.data, bx.data);
             }
             else
               vrow[i0] = a;
@@ -595,19 +745,13 @@ private:
               VA bx, d;
               bx.load(xm + o);
               d.load(xzm + o);
-              vrow[i0].data =
-                S::permute2(S::permute2(a.data, ix, bx.data), iz, S::permute2(c.data, ix, d.data));
+              vrow[i0].data = S::shift_z(S::shift_x(a.data, bx.data), S::shift_x(c.data, d.data));
             }
             else
-              vrow[i0].data = S::permute2(a.data, iz, c.data);
+              vrow[i0].data = S::shift_z(a.data, c.data);
           });
       }
     }
-#else
-    (void)src;
-    (void)b;
-    (void)values;
-#endif
   }
 
   // Add the cell values of a fast batch into the blocks given by the
@@ -616,8 +760,7 @@ private:
   void
   write_fast(const VA * values, Number * const * ptr) const
   {
-#ifdef __AVX512F__
-    using S                     = PatchInternal::Simd<Number>;
+    using S                     = PatchInternal::LaneShift<Number, n_lanes>;
     constexpr bool bottom       = rt == 0;
     constexpr bool below_bottom = rt == 1;
     constexpr int  n1           = k + 1;
@@ -656,14 +799,11 @@ private:
                       constexpr int i0   = sxi ? 0 : a0;
                       const int     i2   = szi ? 0 : a2;
                       const int     node = (i2 * n1 + i1) * n1 + i0;
-                      constexpr int t    = sxi * 8 + szi * 4 + dx * 2 + dz;
                       VA            v;
                       if constexpr(c == 0)
                         v = values[node];
                       else
-                        v.data = S::permute_z(typename S::Mask(write_mask[t]),
-                                              values[node].data,
-                                              _mm512_load_si512(write_index[t].data()));
+                        v.data = S::template contribution<sxi, szi, dx, dz>(values[node].data);
                       if(first)
                         sum = v;
                       else
@@ -686,10 +826,6 @@ private:
         }
       }
     });
-#else
-    (void)values;
-    (void)ptr;
-#endif
   }
 
   template<int k>
@@ -909,15 +1045,6 @@ private:
   Shape                shape_xz;
   std::array<Shape, 4> shapes_y;
   AlignedVector<VA>    geometry;
-
-  // permutation indices: read from the own batch and the lower neighbor in
-  // x and z, and for the write per (shift in x, shift in z, destination x-1,
-  // destination z-1), as 512-bit vectors of 32-bit (float) or 64-bit
-  // (double) lane indices
-  alignas(64) std::array<int, 16> index_x;
-  alignas(64) std::array<int, 16> index_z;
-  alignas(64) std::array<std::array<int, 16>, 16> write_index;
-  std::array<unsigned int, 16> write_mask;
 };
 
 template<int dim, typename Number>
@@ -1322,40 +1449,6 @@ PatchLayoutFE<dim, Number>::do_setup(const MatrixFree<dim, Number> &            
         geometry[4 * p + 2][l] = factor_laplace / (h[2] * h[2]);
         geometry[4 * p + 3][l] = 1. / (h[0] * h[1] * h[2]);
       }
-  }
-
-  // permutation indices
-  {
-    const auto store = [](const std::array<int, L> & a, std::array<int, 16> & out) {
-      out.fill(0);
-      for(unsigned int l = 0; l < L; ++l)
-        out[L == 16 ? l : 2 * l] = a[l];
-    };
-    std::array<int, L> ix, iz;
-    for(unsigned int l = 0; l < L; ++l)
-    {
-      const int px = l % Px, pz = l / Px;
-      ix[l] = px > 0 ? l - 1 : L + l + Px - 1;
-      iz[l] = pz > 0 ? l - Px : L + l + (Pz - 1) * Px;
-    }
-    store(ix, index_x);
-    store(iz, index_z);
-    for(int t = 0; t < 16; ++t)
-    {
-      const int          sxi = t >> 3, szi = (t >> 2) & 1, dx = (t >> 1) & 1, dz = t & 1;
-      std::array<int, L> idx;
-      unsigned int       mask = 0;
-      for(unsigned int l = 0; l < L; ++l)
-      {
-        const int  px = l % Px, pz = l / Px;
-        const int  sx = px + sxi - int(Px) * dx, sz = pz + szi - int(Pz) * dz;
-        const bool valid = sx >= 0 && sx < int(Px) && sz >= 0 && sz < int(Pz);
-        idx[l]           = valid ? sz * Px + sx : 0;
-        mask |= (valid ? 1u : 0u) << l;
-      }
-      store(idx, write_index[t]);
-      write_mask[t] = mask;
-    }
   }
 
   // schedules: zeroing of the blocks at their first write in vmult(); in the

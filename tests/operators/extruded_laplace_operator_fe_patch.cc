@@ -27,7 +27,10 @@
 // basic version of setup_block_inverse(), exact in parallel), the Chebyshev
 // iteration with the block update embedded in the loop (against
 // dealii::PreconditionChebyshev on the same layout), and the cell access by
-// the cell batches of the MatrixFree object used by the transfers.
+// the cell batches of the MatrixFree object used by the transfers. Also test
+// the DG operator in the order of the patch batches and the polynomial
+// transfer to the next coarser degree, with the patch layout on both levels
+// or (coarse degree 1) on the fine level only.
 
 #include <deal.II/base/conditional_ostream.h>
 #include <deal.II/distributed/tria.h>
@@ -38,6 +41,7 @@
 #include <deal.II/lac/precondition.h>
 
 #include <exadg/incompressible_navier_stokes/spatial_discretization/operators/laplace_operator_extruded.h>
+#include <exadg/incompressible_navier_stokes/time_integration/poisson_solver.h>
 #include <exadg/operators/constraints.h>
 #include <exadg/solvers_and_preconditioners/preconditioners/chebyshev_scratch.h>
 
@@ -349,6 +353,102 @@ test(const unsigned int n_refinements)
     dg.prolongate_and_add(y, x, reference);
     dg_fe_order.prolongate_and_add(y_fe, x_patch, op);
     compare("DG prolongation in the FE order", y_fe, y);
+  }
+
+  // polynomial transfer to the next coarser degree on the same mesh
+  {
+    constexpr unsigned int  degree_coarse = LaplaceOperator::get_coarser_fe_degree(degree);
+    dealii::FE_Q<dim>       fe_coarse(degree_coarse);
+    dealii::DoFHandler<dim> dof_coarse(tria);
+    dealii::AffineConstraints<Number> constraints_coarse;
+    std::vector<
+      dealii::GridTools::PeriodicFacePair<typename dealii::DoFHandler<dim>::cell_iterator>>
+               periodic_coarse;
+    const auto make_constraints_coarse = [&]() {
+      constraints_coarse.reinit(dof_coarse.locally_owned_dofs(),
+                                dealii::DoFTools::extract_locally_relevant_dofs(dof_coarse));
+      for(const auto & face_pair : periodic_coarse)
+        ExaDG::Periodicity::make_periodicity_constraints_recursively(
+          face_pair.cell[0]->face(face_pair.face_idx[0]),
+          face_pair.cell[1]->face(face_pair.face_idx[1]),
+          constraints_coarse);
+      constraints_coarse.close();
+    };
+    dof_coarse.distribute_dofs(fe_coarse);
+    dealii::GridTools::collect_periodic_faces(dof_coarse, 10, 11, 0, periodic_coarse);
+    dealii::GridTools::collect_periodic_faces(dof_coarse, 14, 15, 2, periodic_coarse);
+    make_constraints_coarse();
+    {
+      typename dealii::MatrixFree<dim, Number>::AdditionalData mf_data;
+      mf_data.cell_vectorization_category = categories;
+      dealii::DoFRenumbering::matrix_free_data_locality(dof_coarse, constraints_coarse, mf_data);
+    }
+    make_constraints_coarse();
+    Operator reference_coarse, op_coarse;
+    reference_coarse.reinit(
+      *mapping, dof_coarse, constraints_coarse, categories, dealii::QGauss<1>(degree_coarse + 1));
+    op_coarse.reinit(
+      *mapping, dof_coarse, constraints_coarse, categories, dealii::QGauss<1>(degree_coarse + 1));
+    std::string message_coarse;
+    const bool  coarse_patch = op_coarse.setup_patch_layout(constraints_coarse, message_coarse);
+    pcout << "  coarse degree " << degree_coarse
+          << ", patch layout on the coarse level: " << (coarse_patch ? "yes" : "no") << std::endl;
+    const auto zero_constrained_coarse = [&](VectorType & v) {
+      for(const unsigned int i : reference_coarse.get_matrix_free().get_constrained_dofs())
+        v.local_element(i) = 0;
+    };
+    const auto to_layout_coarse = [&](const VectorType & v_mf) {
+      VectorType v;
+      op_coarse.initialize_dof_vector(v);
+      if(coarse_patch)
+      {
+        v_mf.update_ghost_values();
+        op_coarse.copy_patch_from_matrix_free(v, v_mf);
+        v_mf.zero_out_ghost_values();
+      }
+      else
+        v = v_mf;
+      return v;
+    };
+    const auto to_mf_coarse = [&](const VectorType & v) {
+      if(!coarse_patch)
+        return v;
+      VectorType v_mf;
+      reference_coarse.initialize_dof_vector(v_mf);
+      op_coarse.copy_patch_to_matrix_free(v_mf, v);
+      return v_mf;
+    };
+
+    LaplaceOperator::MGTwoLevelTransferFromOperator<dim, Number> transfer_reference(
+      reference, reference_coarse),
+      transfer(op, op_coarse);
+
+    VectorType v_coarse;
+    reference_coarse.initialize_dof_vector(v_coarse);
+    fill_vector(v_coarse, 7);
+    zero_constrained_coarse(v_coarse);
+    VectorType y, y_patch;
+    reference.initialize_dof_vector(y);
+    op.initialize_dof_vector(y_patch);
+    transfer_reference.prolongate_and_add(y, v_coarse);
+    zero_constrained(y);
+    transfer.prolongate_and_add(y_patch, to_layout_coarse(v_coarse));
+    compare("p-transfer prolongation", to_mf(y_patch), y);
+
+    VectorType r, r_patch;
+    reference_coarse.initialize_dof_vector(r);
+    op_coarse.initialize_dof_vector(r_patch);
+    transfer_reference.restrict_and_add(r, x);
+    zero_constrained_coarse(r);
+    transfer.restrict_and_add(r_patch, x_patch);
+    compare("p-transfer restriction", to_mf_coarse(r_patch), r);
+
+    r       = 0;
+    r_patch = 0;
+    transfer_reference.restrict_residual(r, b, x);
+    zero_constrained_coarse(r);
+    transfer.restrict_residual(r_patch, b_patch, x_patch);
+    compare("p-transfer residual restriction", to_mf_coarse(r_patch), r);
   }
 }
 

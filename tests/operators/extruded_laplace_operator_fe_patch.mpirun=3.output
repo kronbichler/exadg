@@ -15,6 +15,10 @@ FE degree 2, double, 768 cells, 7225 DoFs
   DG product in the FE order                    : OK
   DG residual restriction in the FE order       : OK
   DG prolongation in the FE order               : OK
+  coarse degree 1, patch layout on the coarse level: no
+  p-transfer prolongation                       : OK
+  p-transfer restriction                        : OK
+  p-transfer residual restriction               : OK
 FE degree 2, float, 768 cells, 7225 DoFs
   patch layout set up: yes
   conversion of the layouts                     : OK
@@ -32,6 +36,10 @@ FE degree 2, float, 768 cells, 7225 DoFs
   DG product in the FE order                    : OK
   DG residual restriction in the FE order       : OK
   DG prolongation in the FE order               : OK
+  coarse degree 1, patch layout on the coarse level: no
+  p-transfer prolongation                       : OK
+  p-transfer restriction                        : OK
+  p-transfer residual restriction               : OK
 FE degree 3, double, 768 cells, 23125 DoFs
   patch layout set up: yes
   conversion of the layouts                     : OK
@@ -49,6 +57,10 @@ FE degree 3, double, 768 cells, 23125 DoFs
   DG product in the FE order                    : OK
   DG residual restriction in the FE order       : OK
   DG prolongation in the FE order               : OK
+  coarse degree 2, patch layout on the coarse level: yes
+  p-transfer prolongation                       : OK
+  p-transfer restriction                        : OK
+  p-transfer residual restriction               : OK
 FE degree 3, float, 768 cells, 23125 DoFs
   patch layout set up: yes
   conversion of the layouts                     : OK
@@ -66,6 +78,10 @@ FE degree 3, float, 768 cells, 23125 DoFs
   DG product in the FE order                    : OK
   DG residual restriction in the FE order       : OK
   DG prolongation in the FE order               : OK
+  coarse degree 2, patch layout on the coarse level: yes
+  p-transfer prolongation                       : OK
+  p-transfer restriction                        : OK
+  p-transfer residual restriction               : OK
 FE degree 4, float, 768 cells, 53361 DoFs
   patch layout set up: yes
   conversion of the layouts                     : OK
@@ -83,3 +99,7 @@ FE degree 4, float, 768 cells, 53361 DoFs
   DG product in the FE order                    : OK
   DG residual restriction in the FE order       : OK
   DG prolongation in the FE order               : OK
+  coarse degree 2, patch layout on the coarse level: yes
+  p-transfer prolongation                       : OK
+  p-transfer restriction                        : OK
+  p-transfer residual restriction               : OK
