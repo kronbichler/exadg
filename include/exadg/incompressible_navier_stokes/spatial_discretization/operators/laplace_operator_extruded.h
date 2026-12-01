@@ -49,6 +49,7 @@
 
 #include <exadg/incompressible_navier_stokes/spatial_discretization/operators/extruded_mapping_info.h>
 #include <exadg/incompressible_navier_stokes/spatial_discretization/operators/face_integral_helper.h>
+#include <exadg/incompressible_navier_stokes/spatial_discretization/operators/laplace_operator_fe_patch.h>
 #include <exadg/solvers_and_preconditioners/preconditioners/scratch_matrix_vector_product.h>
 
 
@@ -878,7 +879,9 @@ public:
   void
   initialize_dof_vector(VectorType & vec) const
   {
-    if(comm_sm)
+    if(patch)
+      vec.reinit(patch->get_partitioner());
+    else if(comm_sm)
       vec.reinit(matrix_free.get_dof_info().vector_partitioner, *comm_sm);
     else
       matrix_free.initialize_dof_vector(vec);
@@ -888,6 +891,13 @@ public:
   vmult(VectorType & dst, const VectorType & src) const
   {
     Timer timer;
+    if(patch)
+    {
+      patch->vmult(dst, src);
+      timings[t_vmult_count] += 1;
+      timings[t_vmult_total] += timer.wall_time();
+      return;
+    }
     matrix_free.cell_loop(&LaplaceOperatorFE::local_apply, this, dst, src, true);
     for(unsigned int i : matrix_free.get_constrained_dofs(0))
       dst.local_element(i) = src.local_element(i);
@@ -908,6 +918,11 @@ public:
   void
   print_exchange_statistics(const std::string & label) const
   {
+    if(patch)
+    {
+      patch->print_statistics(label);
+      return;
+    }
     const MPI_Comm comm = dof_handler->get_mpi_communicator();
     const auto &   part = *matrix_free.get_dof_info().vector_partitioner;
 
@@ -998,6 +1013,8 @@ public:
   void
   print_timings(const std::string & label) const
   {
+    if(patch)
+      return;
     const MPI_Comm comm      = dof_handler->get_mpi_communicator();
     const double   n_scratch = Utilities::MPI::max(timings[t_scratch_count], comm);
     const double   n_vmult   = Utilities::MPI::max(timings[t_vmult_count], comm);
@@ -1070,6 +1087,15 @@ public:
     const std::function<void(const unsigned int, const unsigned int)> & operation_before_loop,
     const std::function<void(const unsigned int, const unsigned int)> & operation_after_loop) const
   {
+    if(patch)
+    {
+      if(operation_before_loop)
+        operation_before_loop(0u, static_cast<unsigned int>(src.locally_owned_size()));
+      patch->vmult(dst, src);
+      if(operation_after_loop)
+        operation_after_loop(0u, static_cast<unsigned int>(dst.locally_owned_size()));
+      return;
+    }
     matrix_free.cell_loop(
       &LaplaceOperatorFE::local_apply, this, dst, src, operation_before_loop, operation_after_loop);
   }
@@ -1101,6 +1127,18 @@ public:
                 const BeforeLoop & before_loop,
                 const AfterLoop &  after_loop) const
   {
+    if(patch)
+    {
+      // with the patch layout: before_loop on all entries, the product into
+      // a buffer, then after_loop on all entries
+      if constexpr(!std::is_same_v<BeforeLoop, std::nullptr_t>)
+        before_loop(0u, static_cast<unsigned int>(src.locally_owned_size()));
+      Timer timer;
+      patch->vmult_after_loop(src, after_loop);
+      timings[t_scratch_count] += 1;
+      timings[t_scratch_total] += timer.wall_time();
+      return;
+    }
     do_vmult_scratch(src, before_loop, after_loop, nullptr);
   }
 
@@ -1447,7 +1485,132 @@ public:
   types::global_dof_index
   m() const
   {
+    if(patch)
+      return patch->get_partitioner()->size();
     return matrix_free.get_dof_handler().n_dofs();
+  }
+
+  // Constrained entries of the vectors: those of the MatrixFree object, none
+  // with the patch layout
+  const std::vector<unsigned int> &
+  get_constrained_dofs() const
+  {
+    static const std::vector<unsigned int> none;
+    return patch ? none : matrix_free.get_constrained_dofs(0);
+  }
+
+  // Cell batches of the users of the level (the transfers, the DG operator
+  // in the same order): those of the MatrixFree object, or the patch
+  // batches with the patch layout, in which case the 'cell' argument of
+  // read_dof_values(), distribute_local_to_global(),
+  // compute_cell_operation_nodal() and the owned variants is a patch batch
+  unsigned int
+  n_cell_batches() const
+  {
+    return patch ? patch->n_batches() : matrix_free.n_cell_batches();
+  }
+
+  unsigned int
+  n_active_lanes(const unsigned int cell) const
+  {
+    return patch ? n_lanes : matrix_free.n_active_entries_per_cell_batch(cell);
+  }
+
+  typename DoFHandler<dim>::cell_iterator
+  get_cell_iterator(const unsigned int cell, const unsigned int lane) const
+  {
+    if(!patch)
+      return matrix_free.get_cell_iterator(cell, lane);
+    const auto & index = patch->get_cell_level_index()[cell][lane];
+    return typename DoFHandler<dim>::cell_iterator(&dof_handler->get_triangulation(),
+                                                   index[0],
+                                                   index[1],
+                                                   dof_handler.get());
+  }
+
+  // --- x-z patch layout on the finest level, see fe_patch_integration_plan.md ---
+  //
+  // Switch the operator to the patch layout of PatchLayoutFE: the vectors,
+  // the products, the block-Jacobi preconditioner of setup_block_batches()
+  // and the cell access then use the patch layout and the patch batches,
+  // see n_cell_batches(). Returns false on all processes (and keeps the
+  // current layout) if the mesh, its partition or the constraints are not
+  // supported, with the reason in 'message'. Collective.
+  template<typename OtherNumber>
+  bool
+  setup_patch_layout(const AffineConstraints<OtherNumber> & constraints, std::string & message)
+  {
+    auto layout = std::make_shared<PatchLayoutFE<dim, Number>>();
+    if(!layout->setup(matrix_free, mapping_info, constraints, factor_mass, factor_laplace, message))
+    {
+      patch.reset();
+      return false;
+    }
+    patch = layout;
+    return true;
+  }
+
+  bool
+  uses_patch_layout() const
+  {
+    return patch.get() != nullptr;
+  }
+
+  const PatchLayoutFE<dim, Number> &
+  get_patch_layout() const
+  {
+    AssertThrow(patch, ExcMessage("Patch layout not set up"));
+    return *patch;
+  }
+
+  // Ghost update and compress of a vector of the operator; with the patch
+  // layout only the entries read by the cells are exchanged
+  void
+  update_ghost_values(const VectorType & vec) const
+  {
+    if(patch)
+      patch->update_ghost_values(vec);
+    else
+      vec.update_ghost_values();
+  }
+
+  void
+  zero_out_ghost_values(const VectorType & vec) const
+  {
+    if(patch)
+      patch->zero_out_ghost_values(vec);
+    else
+      vec.zero_out_ghost_values();
+  }
+
+  void
+  compress_add(VectorType & vec) const
+  {
+    if(patch)
+      patch->compress_add(vec);
+    else
+      vec.compress(VectorOperation::add);
+  }
+
+  // Read the values at the nodes of the own box of each cell of a patch
+  // batch (zero elsewhere), which assigns each DoF to exactly one cell, or
+  // add them into dst; only with the patch layout
+  template<int degree>
+  void
+  read_dof_values_owned(const unsigned int        cell,
+                        const VectorType &        src,
+                        VectorizedArray<Number> * values) const
+  {
+    patch->template access_owned<degree, false>(cell, values, const_cast<Number *>(src.begin()));
+  }
+
+  template<int degree>
+  void
+  distribute_local_to_global_owned(const unsigned int        cell,
+                                   VectorizedArray<Number> * values,
+                                   VectorType &              dst) const
+  {
+    patch->template access_owned<degree, true>(cell, values, dst.begin());
   }
 
   Number
@@ -1466,6 +1629,26 @@ public:
   void
   compute_inverse_diagonal(VectorType & vector) const
   {
+    if(patch)
+    {
+      // the diagonal of the MatrixFree layout, read at the nodes of the
+      // boxes
+      VectorType diagonal;
+      matrix_free.initialize_dof_vector(diagonal);
+      unsigned int dummy = 0;
+      matrix_free.cell_loop(&LaplaceOperatorFE::local_compute_diagonal, this, diagonal, dummy);
+      for(unsigned int i : matrix_free.get_constrained_dofs(0))
+        diagonal.local_element(i) = 1;
+      diagonal.update_ghost_values();
+      initialize_dof_vector(vector);
+      copy_patch_from_matrix_free(vector, diagonal);
+      for(unsigned int i = 0; i < vector.locally_owned_size(); ++i)
+      {
+        AssertThrow(vector.local_element(i) > 0, ExcInternalError());
+        vector.local_element(i) = Number(1.) / vector.local_element(i);
+      }
+      return;
+    }
     matrix_free.initialize_dof_vector(vector);
     unsigned int dummy = 0;
     matrix_free.cell_loop(&LaplaceOperatorFE::local_compute_diagonal, this, vector, dummy);
@@ -2084,6 +2267,9 @@ public:
   bool
   setup_block_batches()
   {
+    // the patch layout has its own blocks
+    if(patch)
+      return true;
     block_batch_start.clear();
     block_batch_end.clear();
     block_batch_fe_indices.clear();
@@ -2504,7 +2690,7 @@ public:
   bool
   has_block_batches() const
   {
-    return !block_batch_index.empty();
+    return patch || !block_batch_index.empty();
   }
 
   // Flags per chunk of ScratchMatrixVectorProduct::chunk_size locally owned
@@ -2513,6 +2699,8 @@ public:
   const std::vector<unsigned char> &
   get_block_residual_chunks() const
   {
+    if(patch)
+      return patch->get_block_residual_chunks();
     return block_residual_chunks;
   }
 
@@ -2523,6 +2711,11 @@ public:
   apply_block_inverse_vectorized(VectorType & dst, const VectorType & src) const
   {
     Assert(has_block_batches(), ExcMessage("Call setup_block_batches() first"));
+    if(patch)
+    {
+      patch->apply_block_inverse(dst, src);
+      return;
+    }
     // the input with zero ghost entries, as the unknowns of other processes
     // are dropped from the blocks
     block_input.copy_locally_owned_data_from(src);
@@ -2553,7 +2746,14 @@ public:
                                   const Number       factor) const
   {
     Assert(has_block_batches(), ExcMessage("Call setup_block_batches() first"));
-    Timer              total_timer;
+    Timer total_timer;
+    if(patch)
+    {
+      patch->vmult_with_block_update(src, after_loop, rhs, target, factor);
+      timings[t_scratch_count] += 1;
+      timings[t_scratch_total] += total_timer.wall_time();
+      return;
+    }
     const unsigned int n_batches = matrix_free.n_cell_batches();
     do_vmult_scratch(
       src, nullptr, after_loop, [&](const unsigned int position, const Number * scratch_array) {
@@ -2658,6 +2858,21 @@ public:
                              VectorizedArray<Number> * dof_values,
                              VectorType &              dst) const
   {
+    if(patch)
+    {
+      patch->template add_cell<degree>(cell, dof_values, dst.begin());
+      return;
+    }
+    distribute_local_to_global_matrix_free<degree, apply_hanging_nodes>(cell, dof_values, dst);
+  }
+
+  // distribute_local_to_global() in the layout of the MatrixFree object
+  template<int degree, bool apply_hanging_nodes = true>
+  void
+  distribute_local_to_global_matrix_free(const unsigned int        cell,
+                                         VectorizedArray<Number> * dof_values,
+                                         VectorType &              dst) const
+  {
     if constexpr(apply_hanging_nodes)
       apply_hanging_node_constraints<degree>(cell, true, dof_values);
     scatter_dof_values<degree>(cell, compressed_dof_indices, dof_values, dst);
@@ -2671,6 +2886,74 @@ public:
   read_dof_values(const unsigned int        cell,
                   const VectorType &        src,
                   VectorizedArray<Number> * dof_values) const
+  {
+    if(patch)
+    {
+      patch->template read_cell<degree>(cell, src.begin(), dof_values);
+      return;
+    }
+    read_dof_values_matrix_free<degree>(cell, src, dof_values);
+  }
+
+  // Vectors of the patch layout from/to vectors in the layout of the
+  // MatrixFree object (src with ghost values updated; the second function
+  // compresses dst), with the values at the nodes of the own box of each
+  // cell; for the tests and the diagonal
+  void
+  copy_patch_from_matrix_free(VectorType & dst, const VectorType & src) const
+  {
+    copy_patch_matrix_free<true>(dst, src);
+  }
+
+  void
+  copy_patch_to_matrix_free(VectorType & dst, const VectorType & src) const
+  {
+    copy_patch_matrix_free<false>(dst, src);
+    dst.compress(VectorOperation::add);
+  }
+
+  // Implementation of the two functions above: per cell batch of the
+  // MatrixFree object, the values of the own box of each cell
+  template<bool to_patch>
+  void
+  copy_patch_matrix_free(VectorType & dst, const VectorType & src) const
+  {
+    dst = 0;
+    patch->dispatch_degree([&](auto K) {
+      constexpr int           degree = decltype(K)::value;
+      VectorizedArray<Number> values[Utilities::pow(degree + 1, dim)];
+      for(unsigned int cell = 0; cell < matrix_free.n_cell_batches(); ++cell)
+      {
+        if constexpr(to_patch)
+          read_dof_values_matrix_free<degree>(cell, src, values);
+        else
+          for(auto & v : values)
+            v = Number();
+        for(unsigned int v = 0; v < matrix_free.n_active_entries_per_cell_batch(cell); ++v)
+        {
+          const unsigned int pc = patch->patch_cell_of_matrix_free_cell(cell * n_lanes + v);
+          patch->for_owned_nodes(pc / n_lanes,
+                                 pc % n_lanes,
+                                 [&](const unsigned int node, const unsigned int index) {
+                                   if constexpr(to_patch)
+                                     dst.local_element(index) = values[node][v];
+                                   else
+                                     values[node][v] = src.local_element(index);
+                                 });
+        }
+        // inactive lanes are zero, so the scatter of all lanes is safe
+        if constexpr(!to_patch)
+          scatter_dof_values<degree>(cell, compressed_dof_indices, values, dst);
+      }
+    });
+  }
+
+  // read_dof_values() in the layout of the MatrixFree object
+  template<int degree>
+  void
+  read_dof_values_matrix_free(const unsigned int        cell,
+                              const VectorType &        src,
+                              VectorizedArray<Number> * dof_values) const
   {
     if constexpr(degree <= 2)
     {
@@ -2711,7 +2994,12 @@ public:
                                const VectorType &        src,
                                VectorizedArray<Number> * values) const
   {
-    if(degree <= 2 || (!batch_has_hanging_nodes.empty() && batch_has_hanging_nodes[cell]))
+    if(patch)
+    {
+      patch->template read_cell<degree>(cell, src.begin(), values);
+      patch->template cell_operation<degree>(cell, values);
+    }
+    else if(degree <= 2 || (!batch_has_hanging_nodes.empty() && batch_has_hanging_nodes[cell]))
     {
       read_dof_values<degree>(cell, src, values);
       apply_cell_operation_local<degree>(cell, values);
@@ -3184,7 +3472,7 @@ private:
     // first step of sum factorization as done in the fast path below
     if(!batch_has_hanging_nodes.empty() && batch_has_hanging_nodes[cell_index])
     {
-      read_dof_values<degree>(cell_index, src, quad_values);
+      read_dof_values_matrix_free<degree>(cell_index, src, quad_values);
       apply_cell_operation_local<degree>(cell_index, quad_values);
       apply_hanging_node_constraints<degree>(cell_index, true, quad_values);
       scatter_dof_values<degree>(cell_index, dst_indices, quad_values, dst);
@@ -3301,7 +3589,7 @@ private:
         apply_hanging_node_constraints<degree>(cell_index, true, quad_values);
         diag_values[i] = quad_values[i];
       }
-      distribute_local_to_global<degree, false>(cell_index, diag_values, dst);
+      distribute_local_to_global_matrix_free<degree, false>(cell_index, diag_values, dst);
     }
     else
     {
@@ -3314,7 +3602,7 @@ private:
                                                 static_cast<const VectorizedArray<Number> *>(
                                                   nullptr),
                                                 diag_values);
-      distribute_local_to_global<degree, false>(cell_index, diag_values, dst);
+      distribute_local_to_global_matrix_free<degree, false>(cell_index, diag_values, dst);
     }
   }
 
@@ -4382,6 +4670,9 @@ private:
 
   Number factor_laplace;
   Number factor_mass;
+
+  // x-z patch layout of the finest level, see setup_patch_layout()
+  std::shared_ptr<PatchLayoutFE<dim, Number>> patch;
 };
 
 
@@ -4398,13 +4689,14 @@ public:
 
   template<typename OtherNumber>
   void
-  reinit(const Mapping<dim> &                   mapping,
-         const DoFHandler<dim> &                dof_handler,
-         const AffineConstraints<OtherNumber> & constraints,
-         const std::vector<unsigned int> &      cell_vectorization_category,
-         const Quadrature<1> &                  quadrature,
-         const bool                             is_test,
-         const MPI_Comm                         communicator_shared = MPI_COMM_SELF)
+  reinit(const Mapping<dim> &                                   mapping,
+         const DoFHandler<dim> &                                dof_handler,
+         const AffineConstraints<OtherNumber> &                 constraints,
+         const std::vector<unsigned int> &                      cell_vectorization_category,
+         const Quadrature<1> &                                  quadrature,
+         const bool                                             is_test,
+         const MPI_Comm                                         communicator_shared = MPI_COMM_SELF,
+         const std::vector<ndarray<unsigned int, n_lanes, 2>> * cell_order          = nullptr)
   {
     (void)communicator_shared; // TODO: not yet implemented
     this->is_test                                       = is_test;
@@ -4416,13 +4708,54 @@ public:
     mf_data.overlap_communication_computation    = false;
     mf_data.initialize_mapping                   = false;
     matrix_free.reinit(MappingQ1<dim>(), dof_handler, constraints, quadrature, mf_data);
-    dof_indices.resize(matrix_free.n_cell_batches());
-    for(unsigned int cell = 0; cell < matrix_free.n_cell_batches(); ++cell)
-      for(unsigned int v = 0; v < matrix_free.n_active_entries_per_cell_batch(cell); ++v)
+
+    // cells of the batches, as cell batch * n_lanes + lane of the MatrixFree
+    // object: its batches, or the given order of cells (level, index), e.g.
+    // the patch batches of the FE level (LaplaceOperatorFE::n_cell_batches())
+    std::vector<std::array<unsigned int, n_lanes>> batches;
+    if(cell_order == nullptr)
+    {
+      batches.resize(matrix_free.n_cell_batches());
+      for(unsigned int cell = 0; cell < matrix_free.n_cell_batches(); ++cell)
+        for(unsigned int v = 0; v < n_lanes; ++v)
+          batches[cell][v] = v < matrix_free.n_active_entries_per_cell_batch(cell) ?
+                               cell * n_lanes + v :
+                               numbers::invalid_unsigned_int;
+    }
+    else
+    {
+      std::map<std::pair<unsigned int, unsigned int>, unsigned int> mf_cell;
+      for(unsigned int cell = 0; cell < matrix_free.n_cell_batches(); ++cell)
+        for(unsigned int v = 0; v < matrix_free.n_active_entries_per_cell_batch(cell); ++v)
+        {
+          const auto it                       = matrix_free.get_cell_iterator(cell, v);
+          mf_cell[{it->level(), it->index()}] = cell * n_lanes + v;
+        }
+      batches.resize(cell_order->size());
+      for(unsigned int cell = 0; cell < batches.size(); ++cell)
+        for(unsigned int v = 0; v < n_lanes; ++v)
+          batches[cell][v] = (*cell_order)[cell][v][0] == numbers::invalid_unsigned_int ?
+                               numbers::invalid_unsigned_int :
+                               mf_cell.at({(*cell_order)[cell][v][0], (*cell_order)[cell][v][1]});
+    }
+    const unsigned int n_batches = batches.size();
+    const auto         n_active  = [&](const unsigned int cell) {
+      unsigned int n = 0;
+      while(n < n_lanes && batches[cell][n] != numbers::invalid_unsigned_int)
+        ++n;
+      return n;
+    };
+    const auto get_iterator = [&](const unsigned int cell, const unsigned int v) {
+      return matrix_free.get_cell_iterator(batches[cell][v] / n_lanes, batches[cell][v] % n_lanes);
+    };
+
+    dof_indices.resize(n_batches);
+    for(unsigned int cell = 0; cell < n_batches; ++cell)
+      for(unsigned int v = 0; v < n_active(cell); ++v)
         dof_indices[cell][v] =
           matrix_free.get_dof_info()
             .dof_indices_contiguous[internal::MatrixFreeFunctions::DoFInfo::dof_access_cell]
-                                   [cell * n_lanes + v];
+                                   [batches[cell][v]];
     partitioner = matrix_free.get_dof_info().vector_partitioner;
 
     {
@@ -4430,24 +4763,24 @@ public:
       for(unsigned int i = 0; i < 2 * dim; ++i)
         for(unsigned int j = 0; j < n_lanes; ++j)
           default_argument[i][j] = numbers::invalid_unsigned_int;
-      neighbor_cells.resize(matrix_free.n_cell_batches(), default_argument);
-      mpi_exchange_data_on_faces.resize(matrix_free.n_cell_batches(), default_argument);
+      neighbor_cells.resize(n_batches, default_argument);
+      mpi_exchange_data_on_faces.resize(n_batches, default_argument);
     }
     {
       IndexSet locally_owned_dofs = dof_handler.locally_owned_dofs();
 
       std::vector<unsigned int> cell_indices(dof_handler.get_triangulation().n_active_cells(),
                                              numbers::invalid_unsigned_int);
-      for(unsigned int cell = 0; cell < matrix_free.n_cell_batches(); ++cell)
-        for(unsigned int v = 0; v < matrix_free.n_active_entries_per_cell_batch(cell); ++v)
-          cell_indices[matrix_free.get_cell_iterator(cell, v)->active_cell_index()] =
+      for(unsigned int cell = 0; cell < n_batches; ++cell)
+        for(unsigned int v = 0; v < n_active(cell); ++v)
+          cell_indices[get_iterator(cell, v)->active_cell_index()] =
             cell * VectorizedArray<Number>::size() + v;
 
       std::map<unsigned int, std::vector<std::array<types::global_dof_index, 5>>> proc_neighbors;
-      for(unsigned int cell = 0; cell < matrix_free.n_cell_batches(); ++cell)
-        for(unsigned int v = 0; v < matrix_free.n_active_entries_per_cell_batch(cell); ++v)
+      for(unsigned int cell = 0; cell < n_batches; ++cell)
+        for(unsigned int v = 0; v < n_active(cell); ++v)
         {
-          const auto dcell = matrix_free.get_cell_iterator(cell, v);
+          const auto dcell = get_iterator(cell, v);
           for(unsigned int f = 0; f < 2 * dim; ++f)
           {
             const bool at_boundary           = dcell->at_boundary(f);
@@ -4547,16 +4880,16 @@ public:
       mpi_requests.resize(2 * send_data_process.size());
     }
 
-    cell_level_index.resize(matrix_free.n_cell_batches());
+    cell_level_index.resize(n_batches);
     AssertDimension(cell_level_index.size(), dof_indices.size());
-    for(unsigned int cell = 0; cell < matrix_free.n_cell_batches(); ++cell)
+    for(unsigned int cell = 0; cell < n_batches; ++cell)
       for(unsigned int lane = 0; lane < n_lanes; ++lane)
-        if(lane >= matrix_free.n_active_entries_per_cell_batch(cell))
+        if(lane >= n_active(cell))
           cell_level_index[cell][lane] = {
             {numbers::invalid_unsigned_int, numbers::invalid_unsigned_int}};
         else
         {
-          const auto iter                 = matrix_free.get_cell_iterator(cell, lane);
+          const auto iter                 = get_iterator(cell, lane);
           cell_level_index[cell][lane][0] = iter->level();
           cell_level_index[cell][lane][1] = iter->index();
         }
@@ -5226,6 +5559,10 @@ public:
                              const Output &                         output) const
   {
     AssertThrow(factor_laplace != 0., ExcNotImplemented());
+    AssertThrow(dof_indices.size() == fe_operator.n_cell_batches(),
+                ExcMessage("The DG and FE operators must use the same cell batches, see the "
+                           "cell order of LaplaceOperatorDG::reinit()"));
+
     const unsigned int n_cell_batches = dof_indices.size();
     if(!prolongation_setup_done)
     {
@@ -5478,6 +5815,9 @@ public:
                                     const LaplaceOperatorFE<dim, Number> & fe_operator,
                                     VectorType &                           dst) const
   {
+    AssertThrow(dof_indices.size() == fe_operator.n_cell_batches(),
+                ExcMessage("The DG and FE operators must use the same cell batches, see the "
+                           "cell order of LaplaceOperatorDG::reinit()"));
     Timer total_timer;
     if(factor_laplace != 0.)
       timings[0] += 1;
@@ -5575,7 +5915,7 @@ public:
       timings[12] += time.wall_time();
 
     time.restart();
-    dst.compress(VectorOperation::add);
+    fe_operator.compress_add(dst);
 
     if(factor_laplace != 0)
     {
@@ -5594,7 +5934,10 @@ public:
                      const VectorType &                     fe_correction,
                      const LaplaceOperatorFE<dim, Number> & fe_operator) const
   {
-    fe_correction.update_ghost_values();
+    AssertThrow(dof_indices.size() == fe_operator.n_cell_batches(),
+                ExcMessage("The DG and FE operators must use the same cell batches, see the "
+                           "cell order of LaplaceOperatorDG::reinit()"));
+    fe_operator.update_ghost_values(fe_correction);
     const unsigned int n_cell_batches = dof_indices.size();
 
     // Run loop in reverse direction to increase the cache hits with data
@@ -5625,7 +5968,7 @@ public:
         AssertThrow(false, ExcMessage("Degree " + std::to_string(degree) + " not instantiated"));
     }
 
-    fe_correction.zero_out_ghost_values();
+    fe_operator.zero_out_ghost_values(fe_correction);
   }
 
   void

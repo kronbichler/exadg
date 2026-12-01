@@ -34,8 +34,8 @@
 #include <exadg/incompressible_navier_stokes/time_integration/helper_functions.h>
 #include <exadg/incompressible_navier_stokes/time_integration/poisson_solver.h>
 #include <exadg/incompressible_navier_stokes/time_integration/time_int_bdf_consistent_splitting_extruded.h>
-#include <exadg/matrix_free/integrators.h>
 #include <exadg/incompressible_navier_stokes/user_interface/parameters.h>
+#include <exadg/matrix_free/integrators.h>
 #include <exadg/solvers_and_preconditioners/preconditioners/chebyshev_scratch.h>
 #include <exadg/time_integration/restart.h>
 #include <exadg/time_integration/time_step_calculation.h>
@@ -277,8 +277,8 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::TimeIntBDFConsistentSplittin
   const SolverSettingsExtruded & settings = this->param.solver_settings_extruded;
   ig_diagnostic_interval                  = settings.initial_guess_diagnostic_interval;
   extrap_diag_interval                    = settings.extrapolation_diagnostic_interval;
-  extrap_diag_window = std::max(1u, settings.extrapolation_diagnostic_window);
-  extrap_diag_dump_interval = settings.extrapolation_diagnostic_dump_interval;
+  extrap_diag_window                      = std::max(1u, settings.extrapolation_diagnostic_window);
+  extrap_diag_dump_interval               = settings.extrapolation_diagnostic_dump_interval;
   fused_momentum_rhs                      = settings.fused_momentum_rhs;
   momentum_rhs_norm_interval              = std::max(1u, settings.momentum_rhs_norm_interval);
   check_fused_momentum_rhs                = settings.check_fused_momentum_rhs;
@@ -1828,7 +1828,6 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::prepare_vectors_for_next_tim
 
 
 
-
 // Logarithmic histogram bins of the extrapolation diagnostic: bin 0 collects
 // values below 10^extrap_diag_log_min, the last bin values above
 // 10^extrap_diag_log_max
@@ -1957,7 +1956,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::extrapolation_diagnostic()
   // quantity of the CFL condition), 14: 1-norm, 15: max-norm; 16-18: integral
   // of the length of the cell along the reference directions, |J e_d|;
   // 19: maximum of |u| over the quadrature points
-  constexpr unsigned int                 n_entries = 20;
+  constexpr unsigned int                     n_entries = 20;
   std::vector<std::array<double, n_entries>> cell_data;
   cell_data.reserve(mf.n_cell_batches() * dealii::VectorizedArray<Number>::size());
   {
@@ -1990,10 +1989,10 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::extrapolation_diagnostic()
               n1 += std::abs(r);
               ninf = std::max(ninf, std::abs(r));
             }
-            sums[13] = std::max(sums[13], std::sqrt(n2));
-            sums[14] = std::max(sums[14], n1);
-            sums[15] = std::max(sums[15], ninf);
-            sums[19] = std::max(sums[19], u.norm());
+            sums[13]       = std::max(sums[13], std::sqrt(n2));
+            sums[14]       = std::max(sums[14], n1);
+            sums[15]       = std::max(sums[15], ninf);
+            sums[19]       = std::max(sums[19], u.norm());
             auto const jac = dealii::invert(dealii::transpose(inv_t));
             for(unsigned int j = 0; j < dim; ++j)
             {
@@ -2040,7 +2039,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::extrapolation_diagnostic()
     extrap_diag_vectors[i].zero_out_ghost_values();
   pressure_np.zero_out_ghost_values();
 
-  MPI_Comm const        comm = solution_rt.get_mpi_communicator();
+  MPI_Comm const                comm   = solution_rt.get_mpi_communicator();
   std::array<double, n_entries> global = {};
   for(auto const & data : cell_data)
     for(unsigned int e = 0; e < n_entries; ++e)
@@ -2057,30 +2056,29 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::extrapolation_diagnostic()
   double const mean_p  = global[8] / volume;
   double const u_rms   = std::sqrt(global[3] / volume);
   double const p_rms   = std::sqrt(std::max(global[9] / volume - mean_p * mean_p, 1e-300));
-  auto const   centered = [](double const sum, double const sum_sqr, double const mean,
-                           double const vol) {
-    return std::max(sum_sqr - 2. * mean * sum + mean * mean * vol, 0.);
-  };
+  auto const   centered =
+    [](double const sum, double const sum_sqr, double const mean, double const vol) {
+      return std::max(sum_sqr - 2. * mean * sum + mean * mean * vol, 0.);
+    };
 
   // per-step histograms of the four quantities: ratio of extrapolation error
   // to increment for u and p, and extrapolation error relative to the RMS of
   // the field for u and p; together with the location of the largest error
   std::vector<std::vector<unsigned long>> step_hist(4,
                                                     std::vector<unsigned long>(extrap_diag_n_bins));
-  std::array<double, 4>                     max_value = {};
-  std::array<dealii::Point<dim>, 4>         max_location;
-  unsigned int                              max_rel_u_cell = 0;
+  std::array<double, 4>                   max_value = {};
+  std::array<dealii::Point<dim>, 4>       max_location;
+  unsigned int                            max_rel_u_cell = 0;
   for(unsigned int c = 0; c < cell_data.size(); ++c)
   {
-    auto const & data = cell_data[c];
-    double const vol = data[0];
-    double const ep2 = centered(data[4], data[5], mean_ep, vol);
-    double const dp2 = centered(data[6], data[7], mean_dp, vol);
-    std::array<double, 4> const values = {
-      {std::sqrt(data[1] / std::max(data[2], 1e-300)),
-       std::sqrt(data[1] / vol) / u_rms,
-       std::sqrt(ep2 / std::max(dp2, 1e-300)),
-       std::sqrt(ep2 / vol) / p_rms}};
+    auto const &                data   = cell_data[c];
+    double const                vol    = data[0];
+    double const                ep2    = centered(data[4], data[5], mean_ep, vol);
+    double const                dp2    = centered(data[6], data[7], mean_dp, vol);
+    std::array<double, 4> const values = {{std::sqrt(data[1] / std::max(data[2], 1e-300)),
+                                           std::sqrt(data[1] / vol) / u_rms,
+                                           std::sqrt(ep2 / std::max(dp2, 1e-300)),
+                                           std::sqrt(ep2 / vol) / p_rms}};
     for(unsigned int k = 0; k < 4; ++k)
     {
       ++step_hist[k][extrap_diag_bin(values[k])];
@@ -2104,8 +2102,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::extrapolation_diagnostic()
       dealii::ArrayView<unsigned long>(step_hist[k].data(), step_hist[k].size()));
     auto const min_max = dealii::Utilities::MPI::min_max_avg(max_value[k], comm);
     max_value[k]       = min_max.max;
-    max_location[k] =
-      dealii::Utilities::MPI::broadcast(comm, max_location[k], min_max.max_index);
+    max_location[k] = dealii::Utilities::MPI::broadcast(comm, max_location[k], min_max.max_index);
   }
 
   // local Courant measures: data of the cell of the largest relative velocity
@@ -2751,8 +2748,8 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::read_restart_vectors()
 
   this->pcout << "Reading restart velocity[0]->norm: " << std::setprecision(8)
               << velocity[0].l2_norm() << std::endl;
-  this->pcout << "Time for restart: " << std::defaultfloat << std::setprecision(3) <<
-    timer.wall_time() << " s" << std::endl;
+  this->pcout << "Time for restart: " << std::defaultfloat << std::setprecision(3)
+              << timer.wall_time() << " s" << std::endl;
 }
 
 // instantiations

@@ -1606,8 +1606,8 @@ private:
 
   double wall_time_limit = std::numeric_limits<double>::max();
 
-  double       cfl                 = 0.35;
-  unsigned int max_time_steps      = std::numeric_limits<int>::max();
+  double       cfl            = 0.35;
+  unsigned int max_time_steps = std::numeric_limits<int>::max();
 
   // grid
   bool consider_box_distort = false; // distort the box grid before mapping

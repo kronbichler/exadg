@@ -138,6 +138,13 @@ struct SolverSettingsExtruded
   bool fe_block_hanging_levels     = false;
   bool fe_block_hanging_correction = false;
 
+  // x-z patch layout of the finest FE level (operator, block-Jacobi
+  // smoother and transfers), used if the mesh and its partition support it,
+  // with the DG residual restriction and the prolongation (not fused into
+  // the DG smoother) in the order of the FE patch batches, see
+  // fe_patch_integration_plan.md
+  bool fe_patch_layout = false;
+
   // --- communication of the FE levels ---
 
   // fraction of the interior cell batches run before the cell batches
@@ -291,6 +298,9 @@ struct SolverSettingsExtruded
       prm.add_parameter("FEBlockHangingCorrection",
                         fe_block_hanging_correction,
                         "FE block Jacobi on hanging levels: finer neighbors in the surrogate");
+      prm.add_parameter("FEPatchLayout",
+                        fe_patch_layout,
+                        "x-z patch layout of the finest FE level, if the mesh supports it");
 
       prm.add_parameter(
         "FEOverlapSplit",
@@ -377,6 +387,7 @@ struct SolverSettingsExtruded
     line("FE block from scratch:", str(fe_block_from_scratch));
     line("FE block hanging levels / correction:",
          str(fe_block_hanging_levels) + " / " + str(fe_block_hanging_correction));
+    line("FE patch layout:", str(fe_patch_layout));
     line("FE overlap split:", str(fe_overlap_split));
     line("FE MPI progress interval:", str(fe_mpi_progress_interval));
     line("FE loop order numbering:", str(fe_loop_order_numbering));

@@ -1,0 +1,1476 @@
+/*  ______________________________________________________________________
+ *
+ *  ExaDG - High-Order Discontinuous Galerkin for the Exa-Scale
+ *
+ *  Copyright (C) 2026 by the ExaDG authors
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ *  ______________________________________________________________________
+ */
+
+#pragma once
+
+#include <deal.II/base/index_set.h>
+#include <deal.II/base/mpi.h>
+#include <deal.II/base/partitioner.h>
+#include <deal.II/dofs/dof_handler.h>
+#include <deal.II/grid/grid_tools.h>
+#include <deal.II/lac/affine_constraints.h>
+#include <deal.II/lac/la_parallel_vector.h>
+#include <deal.II/lac/tensor_product_matrix.h>
+#include <deal.II/matrix_free/evaluation_kernels.h>
+#include <deal.II/matrix_free/fe_evaluation.h>
+#include <deal.II/matrix_free/matrix_free.h>
+
+#include <exadg/incompressible_navier_stokes/spatial_discretization/operators/extruded_mapping_info.h>
+
+#ifdef __AVX512F__
+#  include <immintrin.h>
+#endif
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <map>
+#include <numeric>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace LaplaceOperator
+{
+using namespace dealii;
+
+// defined in laplace_operator_extruded.h
+template<int n_q_points_1d, int dim, typename Number>
+void
+compute_cell_lapl(const internal::MatrixFreeFunctions::UnivariateShapeData<Number> & shape_data,
+                  const Extruded::MappingInfo<dim, Number> &                         mapping_info,
+                  const unsigned int                                                 cell,
+                  const Number                                                       factor_mass,
+                  const Number                                                       factor_lapl,
+                  const VectorizedArray<Number> *                                    quad_values,
+                  VectorizedArray<Number> *                                          out_values);
+
+namespace PatchInternal
+{
+// Call f(std::integral_constant<int, i>) for i = 0, ..., N - 1, unrolled at
+// compile time
+template<int N, typename F>
+inline __attribute__((always_inline)) void
+static_for(const F & f)
+{
+  [&]<int... I>(std::integer_sequence<int, I...>)
+  {
+    (f(std::integral_constant<int, I>()), ...);
+  }
+  (std::make_integer_sequence<int, N>());
+}
+
+#ifdef __AVX512F__
+// AVX-512 permutes of VectorizedArray<Number>::data
+template<typename Number>
+struct Simd;
+
+template<>
+struct Simd<float>
+{
+  using V    = __m512;
+  using Mask = __mmask16;
+  static V
+  permute_z(const Mask m, const V a, const __m512i i)
+  {
+    return _mm512_maskz_permutexvar_ps(m, i, a);
+  }
+  static V
+  permute2(const V a, const __m512i i, const V b)
+  {
+    return _mm512_permutex2var_ps(a, i, b);
+  }
+};
+
+template<>
+struct Simd<double>
+{
+  using V    = __m512d;
+  using Mask = __mmask8;
+  static V
+  permute_z(const Mask m, const V a, const __m512i i)
+  {
+    return _mm512_maskz_permutexvar_pd(m, i, a);
+  }
+  static V
+  permute2(const V a, const __m512i i, const V b)
+  {
+    return _mm512_permutex2var_pd(a, i, b);
+  }
+};
+#endif
+} // namespace PatchInternal
+
+
+
+/**
+ * Layout of the finest FE level of the pressure multigrid in x-z patches,
+ * see fe_patch_integration_plan.md and the prototype
+ * benchmarks/laplace_fe_parts/bench_xzpatch.cc.
+ *
+ * A patch batch holds Px x Pz cells (Px = 4 in x, Pz = 4 for float and 2
+ * for double with AVX-512) of one row of cells in y, lane = Px pz + px, on
+ * the global grid of patches. The locally owned cells must form complete
+ * patches. Each cell owns the box of its nodes 1..k in x and z and 1..k in
+ * y (0..k in the bottom row at the wall); the process of the cell owns these
+ * DoFs. The boxes of the cells of a batch are stored as one contiguous block
+ * of k^2 ny vectors (ny = k, or k + 1 in the bottom row), lexicographic in
+ * the nodes and interleaved over the lanes; these are the blocks of the
+ * block-Jacobi preconditioner. A batch reads the boxes of its own block and
+ * of the blocks of its 7 lower neighbors with plain loads and permutes.
+ *
+ * The vectors have a ghost range with the whole block (as stored on the
+ * owner) of every remote neighbor block, so the remote blocks are read like
+ * the local ones; the exchanges of the operator only send the nodes actually
+ * read (Partitioner::set_ghost_indices() with a larger set). The
+ * update_ghost_values() and compress() of the vectors themselves are correct
+ * as well, but send the whole blocks.
+ *
+ * The patch batches define the order of the cells for all users of the
+ * level, see get_cell_level_index().
+ */
+template<int dim, typename Number>
+class PatchLayoutFE
+{
+public:
+  using VectorType                      = LinearAlgebra::distributed::Vector<Number>;
+  using VA                              = VectorizedArray<Number>;
+  static constexpr unsigned int n_lanes = VA::size();
+#ifdef __AVX512F__
+  static constexpr bool supported = dim == 3 && (n_lanes == 16 || n_lanes == 8);
+#else
+  static constexpr bool supported = false;
+#endif
+  static constexpr unsigned int Px = 4;
+  static constexpr unsigned int Pz = n_lanes >= Px ? n_lanes / Px : 1;
+
+  // Set up the layout for the operator with the given MatrixFree object and
+  // geometry. Returns false on all processes, with a reason in 'message', if
+  // the mesh, its partition or the constraints are not supported.
+  // Collective.
+  template<typename OtherNumber>
+  bool
+  setup(const MatrixFree<dim, Number> &            matrix_free,
+        const Extruded::MappingInfo<dim, Number> & mapping_info_in,
+        const AffineConstraints<OtherNumber> &     constraints,
+        const Number                               factor_mass_in,
+        const Number                               factor_laplace_in,
+        std::string &                              message)
+  {
+    if constexpr(!supported)
+    {
+      (void)matrix_free;
+      (void)mapping_info_in;
+      (void)constraints;
+      (void)factor_mass_in;
+      (void)factor_laplace_in;
+      message = "needs dim = 3 and AVX-512";
+      return false;
+    }
+    else
+      return do_setup(
+        matrix_free, mapping_info_in, constraints, factor_mass_in, factor_laplace_in, message);
+  }
+
+  const std::shared_ptr<const Utilities::MPI::Partitioner> &
+  get_partitioner() const
+  {
+    return partitioner_large;
+  }
+
+  unsigned int
+  n_batches() const
+  {
+    return batches.size();
+  }
+
+  // the cells of the patch batches as (level, index), the cell order for
+  // the users of the level
+  const std::vector<ndarray<unsigned int, n_lanes, 2>> &
+  get_cell_level_index() const
+  {
+    return cell_level_index;
+  }
+
+  // all zero: the residual is never needed after the loop
+  const std::vector<unsigned char> &
+  get_block_residual_chunks() const
+  {
+    return block_residual_chunks;
+  }
+
+  // Ghost update of the entries read by the cells (the small set), into
+  // the ghost range in the layout of the larger set. Does nothing if the
+  // vector has its ghost values set by update_ghost_values().
+  void
+  update_ghost_values(const VectorType & vec) const
+  {
+    if(vec.has_ghost_elements())
+      return;
+    Number * data = const_cast<Number *>(vec.begin());
+    partitioner_small->export_to_ghosted_array_start<Number>(
+      exchange_channel,
+      ArrayView<const Number>(data, n_owned),
+      ArrayView<Number>(import_storage.data(), import_storage.size()),
+      ArrayView<Number>(data + n_owned, n_ghost_storage),
+      exchange_requests);
+    partitioner_small->export_to_ghosted_array_finish<Number>(ArrayView<Number>(data + n_owned,
+                                                                                n_ghost_storage),
+                                                              exchange_requests);
+  }
+
+  // Zero the ghost entries set by update_ghost_values(); the other entries
+  // of the ghost range stay zero
+  void
+  zero_out_ghost_values(const VectorType & vec) const
+  {
+    if(vec.has_ghost_elements())
+      return;
+    Number * ghosts = const_cast<Number *>(vec.begin()) + n_owned;
+    for(const auto & [begin, end] : ghost_ranges)
+      std::memset(ghosts + begin, 0, (end - begin) * sizeof(Number));
+  }
+
+  // Add the entries of the ghost range read by the cells (the small set) to
+  // their owners. Afterwards, the whole ghost range is zero: the exchange
+  // moves the entries sent to the front, zeroing their old positions, and
+  // then zeroes the front, while the entries not sent are only ever written
+  // with zeros.
+  void
+  compress_add(VectorType & vec) const
+  {
+    Number * data = vec.begin();
+    partitioner_small->import_from_ghosted_array_start<Number>(
+      VectorOperation::add,
+      exchange_channel,
+      ArrayView<Number>(data + n_owned, n_ghost_storage),
+      ArrayView<Number>(import_storage.data(), import_storage.size()),
+      exchange_requests);
+    partitioner_small->import_from_ghosted_array_finish<Number>(
+      VectorOperation::add,
+      ArrayView<const Number>(import_storage.data(), import_storage.size()),
+      ArrayView<Number>(data, n_owned),
+      ArrayView<Number>(data + n_owned, n_ghost_storage),
+      exchange_requests);
+  }
+
+  // --- access to the cells of patch batch p ---
+
+  // Read all nodes of the cells, lexicographic; src with ghost values
+  template<int k>
+  void
+  read_cell(const unsigned int p, const Number * src, VA * values) const
+  {
+    with_row_type(batches[p].row_type,
+                  [&](auto RT) { read_fast<k, decltype(RT)::value>(src, batches[p], values); });
+  }
+
+  // Add the values at all nodes of the cells into dst (including the ghost
+  // range, to be compressed)
+  template<int k>
+  void
+  add_cell(const unsigned int p, const VA * values, Number * dst) const
+  {
+    Number * targets[8];
+    for(unsigned int nb = 0; nb < 8; ++nb)
+      targets[nb] = dst + batches[p].vec[nb];
+    with_row_type(batches[p].row_type,
+                  [&](auto RT) { write_fast<k, decltype(RT)::value>(values, targets); });
+  }
+
+  // Read the nodes of the own box of each cell, zero at the other nodes, or
+  // add the values at these nodes into dst (add = true); each DoF belongs to
+  // exactly one box
+  template<int k, bool add>
+  void
+  access_owned(const unsigned int p, VA * values, Number * vec) const
+  {
+    constexpr int  n1     = k + 1;
+    const bool     bottom = batches[p].row_type == 0;
+    Number * const block  = vec + batches[p].vec[0];
+    for(int i2 = 0, c = 0; i2 < n1; ++i2)
+      for(int i1 = 0; i1 < n1; ++i1)
+        for(int i0 = 0; i0 < n1; ++i0, ++c)
+          if(i0 == 0 || i2 == 0 || (i1 == 0 && !bottom))
+          {
+            if constexpr(!add)
+              values[c] = Number();
+          }
+          else
+          {
+            Number * ptr = block + owned_index(k, i0, i1, i2, bottom) * n_lanes;
+            if constexpr(add)
+            {
+              VA v;
+              v.load(ptr);
+              v += values[c];
+              v.store(ptr);
+            }
+            else
+              values[c].load(ptr);
+          }
+  }
+
+  // Apply the cell operation to the values of patch batch p in place
+  template<int k>
+  void
+  cell_operation(const unsigned int p, VA * values) const
+  {
+    const auto & shape_data = matrix_free->get_shape_info().data[0];
+    dealii::internal::FEEvaluationImplBasisChange<dealii::internal::evaluate_evenodd,
+                                                  dealii::internal::EvaluatorQuantity::value,
+                                                  dim,
+                                                  k + 1,
+                                                  k + 1>::do_forward(1,
+                                                                     shape_data.shape_values_eo,
+                                                                     values,
+                                                                     values);
+    compute_cell_lapl<k + 1>(
+      shape_data, mapping_patch, p, factor_mass, factor_laplace, values, values);
+    dealii::internal::FEEvaluationImplBasisChange<dealii::internal::evaluate_evenodd,
+                                                  dealii::internal::EvaluatorQuantity::value,
+                                                  dim,
+                                                  k + 1,
+                                                  k + 1>::do_backward(1,
+                                                                      shape_data.shape_values_eo,
+                                                                      false,
+                                                                      values,
+                                                                      values);
+  }
+
+  // --- operations on whole vectors ---
+
+  // dst = A src
+  void
+  vmult(VectorType & dst, const VectorType & src) const
+  {
+    dispatch_degree([&](auto K) { do_vmult<decltype(K)::value>(dst, src); });
+  }
+
+  // dst = P^{-1} src with the block-Jacobi preconditioner
+  void
+  apply_block_inverse(VectorType & dst, const VectorType & src) const
+  {
+    dispatch_degree([&](auto K) {
+      constexpr int k = decltype(K)::value;
+      for(unsigned int p = 0; p < batches.size(); ++p)
+        with_bottom(batches[p].row_type == 0, [&](auto B) {
+          constexpr bool bottom = decltype(B)::value;
+          constexpr int  n      = k * k * (k + int(bottom));
+          VA             values[n];
+          const Number * in  = src.begin() + batches[p].vec[0];
+          Number *       out = dst.begin() + batches[p].vec[0];
+          for(int i = 0; i < n; ++i)
+            values[i].load(in + i * n_lanes);
+          fast_diagonalization<k, bottom>(values, p);
+          for(int i = 0; i < n; ++i)
+            values[i].store(out + i * n_lanes);
+        });
+    });
+  }
+
+  // One step of the Chebyshev iteration with the block-Jacobi
+  // preconditioner, see LaplaceOperatorFE::vmult_scratch_with_block_update():
+  // for each block, as soon as the product is complete there,
+  // after_loop(begin, end, A src) on the range of the block, then
+  // target += factor P^{-1} (rhs - A src) on the block.
+  template<typename AfterLoop>
+  void
+  vmult_with_block_update(const VectorType & src,
+                          const AfterLoop &  after_loop,
+                          const VectorType & rhs,
+                          VectorType &       target,
+                          const Number       factor) const
+  {
+    dispatch_degree(
+      [&](auto K) { do_block_step<decltype(K)::value>(src, after_loop, rhs, target, factor); });
+  }
+
+  // A src into the internal buffer, then after_loop(0, n_owned, A src)
+  template<typename AfterLoop>
+  void
+  vmult_after_loop(const VectorType & src, const AfterLoop & after_loop) const
+  {
+    vmult(accumulation, src);
+    after_loop(0u, n_owned, accumulation.begin());
+    // the block step expects a zero accumulation vector
+    std::memset(accumulation.begin(), 0, n_owned * sizeof(Number));
+  }
+
+  // Run f(node, index) for the nodes of the own box of the cell in lane l of
+  // patch batch p, with the local vector index
+  template<typename F>
+  void
+  for_owned_nodes(const unsigned int p, const unsigned int l, const F & f) const
+  {
+    const int  n1     = degree + 1;
+    const bool bottom = batches[p].row_type == 0;
+    for(int i2 = 1; i2 < n1; ++i2)
+      for(int i1 = bottom ? 0 : 1; i1 < n1; ++i1)
+        for(int i0 = 1; i0 < n1; ++i0)
+          f((i2 * n1 + i1) * n1 + i0,
+            batches[p].vec[0] + owned_index(degree, i0, i1, i2, bottom) * n_lanes + l);
+  }
+
+  // patch batch * n_lanes + lane of a cell of the MatrixFree object, given
+  // as cell batch * n_lanes + lane
+  unsigned int
+  patch_cell_of_matrix_free_cell(const unsigned int cell) const
+  {
+    return mf_to_patch[cell];
+  }
+
+  // Call f(std::integral_constant<int, degree>())
+  template<typename F>
+  void
+  dispatch_degree(const F & f) const
+  {
+    if constexpr(supported)
+    {
+      if(degree == 2)
+        f(std::integral_constant<int, 2>());
+      else if(degree == 3)
+        f(std::integral_constant<int, 3>());
+      else if(degree == 4)
+        f(std::integral_constant<int, 4>());
+#ifndef DEBUG
+      else if(degree == 5)
+        f(std::integral_constant<int, 5>());
+      else if(degree == 6)
+        f(std::integral_constant<int, 6>());
+      else if(degree == 7)
+        f(std::integral_constant<int, 7>());
+      else if(degree == 8)
+        f(std::integral_constant<int, 8>());
+#endif
+      else
+        AssertThrow(false, ExcMessage("Degree " + std::to_string(degree) + " not instantiated"));
+    }
+  }
+
+  // Statistics of the layout over the processes. Collective.
+  void
+  print_statistics(const std::string & label) const
+  {
+    const MPI_Comm        comm  = partitioner_large->get_mpi_communicator();
+    std::array<double, 4> local = {{double(batches.size()),
+                                    double(n_ring_blocks),
+                                    double(partitioner_small->n_ghost_indices()),
+                                    double(n_ghost_storage)}};
+    std::array<double, 4> sum, max;
+    Utilities::MPI::sum(ArrayView<const double>(local), comm, ArrayView<double>(sum));
+    Utilities::MPI::max(ArrayView<const double>(local), comm, ArrayView<double>(max));
+    if(Utilities::MPI::this_mpi_process(comm) == 0)
+      std::cout << "FE patch layout " << label << ": " << sum[0] << " patch batches of " << Px
+                << "x" << Pz << " cells, " << 100. * sum[1] / sum[0]
+                << "% of the blocks updated within the loop, ghost entries read " << sum[2]
+                << " (max " << max[2] << "), stored " << sum[3] << " (max " << max[3] << ")"
+                << std::endl;
+  }
+
+private:
+  struct Batch
+  {
+    // local vector offsets of the blocks of this batch (index 0) and of the
+    // lower neighbors in x (bit 0), y (bit 1) and z (bit 2)
+    std::array<unsigned int, 8> vec;
+    // offsets of the accumulation targets in the block step, in the ring
+    // buffer for the bits set in 'in_ring', in the vector otherwise
+    std::array<unsigned int, 8> acc;
+    unsigned char               in_ring  = 0;
+    unsigned char               row_type = 2; // 0: bottom row, 1: above, 2: other
+    unsigned char               y_shape  = 1;
+    bool                        ring     = false; // own block updated in the loop
+    unsigned int                n_values = 0;     // entries of the own block
+  };
+
+  // 1D eigendecomposition of the surrogate on the owned nodes for h = 1:
+  // vectors with rows by node and columns by eigenvalue index
+  struct Shape
+  {
+    std::vector<Number> vectors, values;
+  };
+
+  template<typename F>
+  static inline __attribute__((always_inline)) void
+  with_bottom(const bool bottom, const F & f)
+  {
+    if(bottom)
+      f(std::true_type());
+    else
+      f(std::false_type());
+  }
+
+  template<typename F>
+  static inline __attribute__((always_inline)) void
+  with_row_type(const unsigned int row_type, const F & f)
+  {
+    if(row_type == 0)
+      f(std::integral_constant<int, 0>());
+    else if(row_type == 1)
+      f(std::integral_constant<int, 1>());
+    else
+      f(std::integral_constant<int, 2>());
+  }
+
+  // position of the owned node (a0, a1, a2) within its block
+  static constexpr int
+  owned_index(const int k, const int a0, const int a1, const int a2, const bool bottom)
+  {
+    return ((a2 - 1) * (k + int(bottom)) + a1 - 1 + int(bottom)) * k + a0 - 1;
+  }
+
+  template<int k, int rt>
+  void
+  read_fast(const Number * src, const Batch & b, VA * values) const
+  {
+#ifdef __AVX512F__
+    using S                     = PatchInternal::Simd<Number>;
+    constexpr bool bottom       = rt == 0;
+    constexpr bool below_bottom = rt == 1;
+    constexpr int  n1           = k + 1;
+    const __m512i  ix           = _mm512_load_si512(index_x.data());
+    const __m512i  iz           = _mm512_load_si512(index_z.data());
+    const Number * ptr[8];
+    for(unsigned int nb = 0; nb < 8; ++nb)
+      ptr[nb] = src + b.vec[nb];
+    for(int i2 = 0; i2 < n1; ++i2)
+    {
+      const bool sz = i2 == 0;
+      const int  a2 = sz ? k : i2;
+      for(int i1 = 0; i1 < n1; ++i1)
+      {
+        const bool     sy   = i1 == 0 && !bottom;
+        const int      a1   = sy ? k : i1;
+        const bool     ob   = sy ? below_bottom : bottom;
+        const int      row  = ((a2 - 1) * (k + int(ob)) + a1 - 1 + int(ob)) * k * int(n_lanes);
+        const unsigned yb   = sy ? 2 : 0;
+        const Number * own  = ptr[yb] + row;
+        const Number * xm   = ptr[yb | 1] + row;
+        const Number * zm   = ptr[yb | 4] + row;
+        const Number * xzm  = ptr[yb | 5] + row;
+        VA *           vrow = values + (i2 * n1 + i1) * n1;
+        if(!sz)
+          PatchInternal::static_for<n1>([&](auto I0) {
+            constexpr int i0 = decltype(I0)::value;
+            constexpr int o  = ((i0 == 0 ? k : i0) - 1) * n_lanes;
+            VA            a;
+            a.load(own + o);
+            if constexpr(i0 == 0)
+            {
+              VA bx;
+              bx.load(xm + o);
+              vrow[i0].data = S::permute2(a.data, ix, bx.data);
+            }
+            else
+              vrow[i0] = a;
+          });
+        else
+          PatchInternal::static_for<n1>([&](auto I0) {
+            constexpr int i0 = decltype(I0)::value;
+            constexpr int o  = ((i0 == 0 ? k : i0) - 1) * n_lanes;
+            VA            a, c;
+            a.load(own + o);
+            c.load(zm + o);
+            if constexpr(i0 == 0)
+            {
+              VA bx, d;
+              bx.load(xm + o);
+              d.load(xzm + o);
+              vrow[i0].data =
+                S::permute2(S::permute2(a.data, ix, bx.data), iz, S::permute2(c.data, ix, d.data));
+            }
+            else
+              vrow[i0].data = S::permute2(a.data, iz, c.data);
+          });
+      }
+    }
+#else
+    (void)src;
+    (void)b;
+    (void)values;
+#endif
+  }
+
+  // Add the cell values of a fast batch into the blocks given by the
+  // pointers per neighbor (own block at index 0), row type rt
+  template<int k, int rt>
+  void
+  write_fast(const VA * values, Number * const * ptr) const
+  {
+#ifdef __AVX512F__
+    using S                     = PatchInternal::Simd<Number>;
+    constexpr bool bottom       = rt == 0;
+    constexpr bool below_bottom = rt == 1;
+    constexpr int  n1           = k + 1;
+    PatchInternal::static_for<8>([&](auto NB) {
+      constexpr int nb = decltype(NB)::value;
+      constexpr int dx = nb & 1, dy = (nb >> 1) & 1, dz = nb >> 2;
+      if constexpr(!(bottom && dy))
+      {
+        constexpr bool dest_bottom = dy ? below_bottom : bottom;
+        Number *       base        = ptr[nb];
+        for(int a2 = dz ? k : 1; a2 <= k; ++a2)
+        {
+          const bool z_top = a2 == k;
+          for(int a1 = dy ? k : (dest_bottom ? 0 : 1); a1 <= k; ++a1)
+          {
+            const int i1 = dy ? 0 : a1;
+            Number *  dst_row =
+              base +
+              ((a2 - 1) * (k + int(dest_bottom)) + a1 - 1 + int(dest_bottom)) * k * int(n_lanes);
+            PatchInternal::static_for<k>([&](auto A0) {
+              constexpr int a0 = decltype(A0)::value + 1;
+              if constexpr(!(dx && a0 != k))
+              {
+                // contributions c = (shift in x) + 2 (shift in z)
+                VA   sum;
+                bool first = true;
+                PatchInternal::static_for<4>([&](auto C) {
+                  constexpr int  c   = decltype(C)::value;
+                  constexpr int  sxi = c & 1, szi = c >> 1;
+                  constexpr bool x_used = dx ? (sxi == 1 && a0 == k) : (sxi == 0 || a0 == k);
+                  if constexpr(x_used)
+                  {
+                    const bool z_used = dz ? (szi == 1 && z_top) : (szi == 0 || z_top);
+                    if(z_used)
+                    {
+                      constexpr int i0   = sxi ? 0 : a0;
+                      const int     i2   = szi ? 0 : a2;
+                      const int     node = (i2 * n1 + i1) * n1 + i0;
+                      constexpr int t    = sxi * 8 + szi * 4 + dx * 2 + dz;
+                      VA            v;
+                      if constexpr(c == 0)
+                        v = values[node];
+                      else
+                        v.data = S::permute_z(typename S::Mask(write_mask[t]),
+                                              values[node].data,
+                                              _mm512_load_si512(write_index[t].data()));
+                      if(first)
+                        sum = v;
+                      else
+                        sum += v;
+                      first = false;
+                    }
+                  }
+                });
+                if(!first)
+                {
+                  Number * p = dst_row + (a0 - 1) * n_lanes;
+                  VA       tmp;
+                  tmp.load(p);
+                  tmp += sum;
+                  tmp.store(p);
+                }
+              }
+            });
+          }
+        }
+      }
+    });
+#else
+    (void)values;
+    (void)ptr;
+#endif
+  }
+
+  template<int k>
+  void
+  do_vmult(VectorType & dst, const VectorType & src) const
+  {
+    const bool src_had_ghosts = src.has_ghost_elements();
+    update_ghost_values(src);
+    // a ghost range filled by the vector's own update_ghost_values()
+    if(dst.has_ghost_elements())
+      dst.zero_out_ghost_values();
+    // the ghost range of dst is zero, the blocks are zeroed at their first
+    // write
+    constexpr int n_nodes = Utilities::pow(k + 1, dim);
+    VA            values[n_nodes];
+    for(unsigned int p = 0; p < batches.size(); ++p)
+    {
+      for(unsigned int i = vmult_zero_index[p]; i < vmult_zero_index[p + 1]; ++i)
+      {
+        const Batch & t = batches[vmult_zero_list[i]];
+        std::memset(dst.begin() + t.vec[0], 0, t.n_values * sizeof(Number));
+      }
+      read_cell<k>(p, src.begin(), values);
+      cell_operation<k>(p, values);
+      add_cell<k>(p, values, dst.begin());
+    }
+    compress_add(dst);
+    if(!src_had_ghosts)
+      zero_out_ghost_values(src);
+  }
+
+  template<int k, typename AfterLoop>
+  void
+  do_block_step(const VectorType & src,
+                const AfterLoop &  after_loop,
+                const VectorType & rhs,
+                VectorType &       target,
+                const Number       factor) const
+  {
+    // the batches run in the order of the storage (rows, then z, then x),
+    // which keeps the blocks in the ring buffer for about two sheets of
+    // batches; the ghost update is finished before the loop and the
+    // compress started after it
+    const bool src_had_ghosts = src.has_ghost_elements();
+    update_ghost_values(src);
+    constexpr int n_nodes = Utilities::pow(k + 1, dim);
+    VA            values[n_nodes];
+    Number *      acc    = accumulation.begin();
+    Number *      ring_p = ring.data();
+    Number *      targets[8];
+    for(unsigned int p = 0; p < batches.size(); ++p)
+    {
+      for(unsigned int i = zero_index[p]; i < zero_index[p + 1]; ++i)
+      {
+        const Batch & t = batches[zero_list[i]];
+        std::memset(ring_p + t.acc[0], 0, t.n_values * sizeof(Number));
+      }
+      const Batch & b = batches[p];
+      for(unsigned int nb = 0; nb < 8; ++nb)
+        targets[nb] = ((b.in_ring >> nb) & 1) ? ring_p + b.acc[nb] : acc + b.acc[nb];
+      with_row_type(b.row_type, [&](auto RT) {
+        constexpr int rt = decltype(RT)::value;
+        read_fast<k, rt>(src.begin(), b, values);
+        cell_operation<k>(p, values);
+        write_fast<k, rt>(values, targets);
+      });
+      for(unsigned int i = complete_index[p]; i < complete_index[p + 1]; ++i)
+      {
+        const unsigned int t = complete_list[i];
+        update_block<k>(t, ring_p + batches[t].acc[0], after_loop, rhs, target, factor);
+      }
+    }
+    compress_add(accumulation);
+    for(const unsigned int t : deferred_blocks)
+    {
+      Number * a = acc + batches[t].vec[0];
+      update_block<k>(t, a, after_loop, rhs, target, factor);
+      std::memset(a, 0, batches[t].n_values * sizeof(Number));
+    }
+    if(!src_had_ghosts)
+      zero_out_ghost_values(src);
+  }
+
+  template<int k, typename AfterLoop>
+  void
+  update_block(const unsigned int t,
+               const Number *     product,
+               const AfterLoop &  after_loop,
+               const VectorType & rhs,
+               VectorType &       target,
+               const Number       factor) const
+  {
+    const Batch &      b     = batches[t];
+    const unsigned int begin = b.vec[0];
+    after_loop(begin, begin + b.n_values, product);
+    with_bottom(b.row_type == 0, [&](auto B) {
+      constexpr bool bottom = decltype(B)::value;
+      constexpr int  n      = k * k * (k + int(bottom));
+      VA             r[n];
+      const Number * pr = rhs.begin() + begin;
+      for(int i = 0; i < n; ++i)
+      {
+        VA a;
+        a.load(product + i * n_lanes);
+        r[i].load(pr + i * n_lanes);
+        r[i] -= a;
+      }
+      fast_diagonalization<k, bottom>(r, t);
+      Number * pt = target.begin() + begin;
+      for(int i = 0; i < n; ++i)
+      {
+        VA x;
+        x.load(pt + i * n_lanes);
+        x += factor * r[i];
+        x.store(pt + i * n_lanes);
+      }
+    });
+  }
+
+  // Apply the inverse of the surrogate blocks of batch p in place on the
+  // values of its owned nodes (lexicographic, x fastest)
+  template<int k, bool bottom>
+  void
+  fast_diagonalization(VA * data, const unsigned int p) const
+  {
+    constexpr int  ny = k + int(bottom), n = k * k * ny;
+    VA             tmp[n];
+    const Number * sx = shape_xz.vectors.data();
+    const Number * sy = shapes_y[batches[p].y_shape].vectors.data();
+    apply_1d<k, 1, n, true>(sx, data, tmp);
+    apply_1d<ny, k, n, true>(sy, tmp, data);
+    apply_1d<k, k * ny, n, true>(sx, data, tmp);
+    const VA *     g  = geometry.data() + 4 * p;
+    const Number * lx = shape_xz.values.data();
+    const Number * ly = shapes_y[batches[p].y_shape].values.data();
+    for(int i2 = 0, c = 0; i2 < k; ++i2)
+    {
+      const VA lz = lx[i2] * g[2] + factor_mass;
+      for(int i1 = 0; i1 < ny; ++i1)
+      {
+        const VA lyz = ly[i1] * g[1] + lz;
+        for(int i0 = 0; i0 < k; ++i0, ++c)
+          tmp[c] = tmp[c] * g[3] / (lx[i0] * g[0] + lyz);
+      }
+    }
+    apply_1d<k, k * ny, n, false>(sx, tmp, data);
+    apply_1d<ny, k, n, false>(sy, data, tmp);
+    apply_1d<k, 1, n, false>(sx, tmp, data);
+  }
+
+  // out = M in along a direction with n entries and the given stride
+  // (transpose: M^T), for n_total entries in all
+  template<int n, int stride, int n_total, bool transpose>
+  static inline __attribute__((always_inline)) void
+  apply_1d(const Number * __restrict m, const VA * __restrict in, VA * __restrict out)
+  {
+    for(int o = 0; o < n_total / (n * stride); ++o)
+      for(int s = 0; s < stride; ++s)
+      {
+        const VA * i_in  = in + o * n * stride + s;
+        VA *       i_out = out + o * n * stride + s;
+        for(int i = 0; i < n; ++i)
+        {
+          VA sum = (transpose ? m[i] : m[i * n]) * i_in[0];
+          for(int j = 1; j < n; ++j)
+            sum += (transpose ? m[j * n + i] : m[i * n + j]) * i_in[j * stride];
+          i_out[i * stride] = sum;
+        }
+      }
+  }
+
+  template<typename OtherNumber>
+  bool
+  do_setup(const MatrixFree<dim, Number> &            mf,
+           const Extruded::MappingInfo<dim, Number> & mapping_info,
+           const AffineConstraints<OtherNumber> &     constraints,
+           const Number                               factor_mass_in,
+           const Number                               factor_laplace_in,
+           std::string &                              message);
+
+
+  const MatrixFree<dim, Number> *    matrix_free = nullptr;
+  unsigned int                       degree      = 0;
+  Number                             factor_mass = 0, factor_laplace = 0;
+  Extruded::MappingInfo<dim, Number> mapping_patch;
+
+  std::vector<Batch>                             batches;
+  std::vector<ndarray<unsigned int, n_lanes, 2>> cell_level_index;
+  std::vector<unsigned int>                      mf_to_patch;
+  std::vector<unsigned char>                     block_residual_chunks;
+
+  // vectors: locally owned entries, ghost range of the larger set, and the
+  // ranges of the small set within it
+  unsigned int                                       n_owned         = 0;
+  unsigned int                                       n_ghost_storage = 0;
+  std::shared_ptr<const Utilities::MPI::Partitioner> partitioner_large;
+  std::shared_ptr<const Utilities::MPI::Partitioner> partitioner_small;
+  std::vector<std::pair<unsigned int, unsigned int>> ghost_ranges;
+  static constexpr unsigned int                      exchange_channel = 7;
+  mutable AlignedVector<Number>                      import_storage;
+  mutable std::vector<MPI_Request>                   exchange_requests;
+
+  // blocks zeroed at each batch in vmult(); in the block step, the blocks
+  // zeroed in the ring buffer and completed at each batch, the blocks updated
+  // after the compress, and the buffers
+  std::vector<unsigned int>     vmult_zero_index, vmult_zero_list;
+  std::vector<unsigned int>     zero_index, zero_list, complete_index, complete_list;
+  std::vector<unsigned int>     deferred_blocks;
+  unsigned int                  n_ring_blocks = 0;
+  mutable AlignedVector<Number> ring;
+  mutable VectorType            accumulation;
+
+  // surrogate of the block-Jacobi preconditioner: 1D eigendecompositions for
+  // h = 1 (shared by x and z, four cases in y: bottom row with upper
+  // neighbor, inner, top row, single row) and per batch the lane factors
+  // factor_laplace / h_d^2 (d = x, y, z) and 1 / (h_x h_y h_z)
+  Shape                shape_xz;
+  std::array<Shape, 4> shapes_y;
+  AlignedVector<VA>    geometry;
+
+  // permutation indices: read from the own batch and the lower neighbor in
+  // x and z, and for the write per (shift in x, shift in z, destination x-1,
+  // destination z-1), as 512-bit vectors of 32-bit (float) or 64-bit
+  // (double) lane indices
+  alignas(64) std::array<int, 16> index_x;
+  alignas(64) std::array<int, 16> index_z;
+  alignas(64) std::array<std::array<int, 16>, 16> write_index;
+  std::array<unsigned int, 16> write_mask;
+};
+
+template<int dim, typename Number>
+template<typename OtherNumber>
+bool
+PatchLayoutFE<dim, Number>::do_setup(const MatrixFree<dim, Number> &            mf,
+                                     const Extruded::MappingInfo<dim, Number> & mapping_info,
+                                     const AffineConstraints<OtherNumber> &     constraints,
+                                     const Number                               factor_mass_in,
+                                     const Number                               factor_laplace_in,
+                                     std::string &                              message)
+{
+  using global_index                     = types::global_dof_index;
+  constexpr unsigned int     L           = n_lanes;
+  const DoFHandler<dim> &    dof_handler = mf.get_dof_handler();
+  const Triangulation<dim> & tria        = dof_handler.get_triangulation();
+  const MPI_Comm             comm        = dof_handler.get_mpi_communicator();
+  const int                  k           = dof_handler.get_fe().degree;
+
+  // checks with a code per reason, agreed on over all processes
+  const std::vector<std::string> reasons = {
+    "",
+    "degree 1",
+    "hanging nodes",
+    "constraints other than periodicity",
+    "cells on different refinement levels",
+    "coarse mesh not a structured box",
+    "cell count in x not divisible by " + std::to_string(Px) + " or in z by " + std::to_string(Pz),
+    "mesh not structured, periodic in x and z with walls in y",
+    "lower neighbor cells missing in the ghost layer",
+    "locally owned cells not forming complete patches of " + std::to_string(Px) + " x " +
+      std::to_string(Pz) + " cells"};
+  unsigned int failure = 0;
+  const auto   check   = [&](const bool ok, const unsigned int code) {
+    if(!ok && failure == 0)
+      failure = code;
+  };
+  const auto agree = [&]() {
+    const unsigned int code = Utilities::MPI::min(failure == 0 ? 1000u : failure, comm);
+    if(code < 1000u)
+    {
+      message = reasons[code];
+      return false;
+    }
+    return true;
+  };
+
+  check(k >= 2, 1);
+  check(!tria.has_hanging_nodes(), 2);
+  for(const auto & line : constraints.get_lines())
+    check(line.entries.size() == 1 && std::abs(line.entries[0].second - 1.) < 1e-12 &&
+            line.inhomogeneity == 0.,
+          3);
+  int min_level = 1000, max_level = -1;
+  for(const auto & cell : tria.active_cell_iterators())
+    if(!cell->is_artificial())
+    {
+      min_level = std::min(min_level, cell->level());
+      max_level = std::max(max_level, cell->level());
+    }
+  min_level = Utilities::MPI::min(min_level, comm);
+  max_level = Utilities::MPI::max(max_level, comm);
+  check(min_level == max_level, 4);
+  if(!agree())
+    return false;
+  const int r = max_level;
+
+  // structured indices of the coarse cells by walking to the lower
+  // boundaries; the result is the same on all processes
+  const unsigned int              n_coarse = tria.n_cells(0);
+  std::vector<std::array<int, 3>> coarse_index(n_coarse);
+  std::array<int, 3>              n_coarse_cells = {{0, 0, 0}};
+  for(auto cell = tria.begin(0); cell != tria.end(0); ++cell)
+    for(unsigned int d = 0; d < 3; ++d)
+    {
+      int  count = 0;
+      auto c     = cell;
+      while(!c->at_boundary(2 * d) && count <= int(n_coarse))
+      {
+        check(c->neighbor_of_neighbor(2 * d) == 2 * d + 1, 5);
+        c = c->neighbor(2 * d);
+        ++count;
+      }
+      coarse_index[cell->index()][d] = count;
+      n_coarse_cells[d]              = std::max(n_coarse_cells[d], count + 1);
+    }
+  {
+    std::set<std::array<int, 3>> unique(coarse_index.begin(), coarse_index.end());
+    check(unique.size() == n_coarse &&
+            n_coarse == unsigned(n_coarse_cells[0] * n_coarse_cells[1] * n_coarse_cells[2]),
+          5);
+  }
+  if(!agree())
+    return false;
+  const std::array<int, 3> n_cells = {
+    {n_coarse_cells[0] << r, n_coarse_cells[1] << r, n_coarse_cells[2] << r}};
+  check(n_cells[0] % int(Px) == 0 && n_cells[2] % int(Pz) == 0, 6);
+  if(!agree())
+    return false;
+  const int nbx = n_cells[0] / Px, nbz = n_cells[2] / Pz;
+
+  // structured index of an active cell from its CellId: the children of a
+  // hexahedron are numbered lexicographically
+  const auto structured = [&](const auto & cell) {
+    typename Triangulation<dim>::cell_iterator coarse = cell;
+    while(coarse->level() > 0)
+      coarse = coarse->parent();
+    std::array<int, 3> c = coarse_index[coarse->index()];
+    for(const auto child : cell->id().get_child_indices())
+      for(unsigned int d = 0; d < 3; ++d)
+        c[d] = 2 * c[d] + ((child >> d) & 1);
+    return c;
+  };
+  const auto key = [&](const std::array<int, 3> & c) {
+    return (std::uint64_t(c[1]) * n_cells[2] + c[2]) * n_cells[0] + c[0];
+  };
+  const auto shifted = [&](std::array<int, 3> c, const int dx, const int dy, const int dz) {
+    c[0] = (c[0] + dx + n_cells[0]) % n_cells[0];
+    c[1] += dy;
+    c[2] = (c[2] + dz + n_cells[2]) % n_cells[2];
+    return c;
+  };
+
+  // locally owned cells, with the check of the neighbors: periodic in x and
+  // z, walls in y
+  struct LocalCell
+  {
+    std::array<int, 3> index;
+    unsigned int       batch, lane;
+    std::array<int, 2> level_index;
+  };
+  std::vector<LocalCell>                local_cells;
+  std::map<std::uint64_t, unsigned int> local_cell_of_key;
+  for(const auto & cell : dof_handler.active_cell_iterators())
+    if(cell->is_locally_owned())
+    {
+      const std::array<int, 3> c = structured(cell);
+      for(unsigned int f = 0; f < 6; ++f)
+      {
+        const unsigned int d        = f / 2;
+        const int          step     = (f % 2) ? 1 : -1;
+        const bool         periodic = cell->has_periodic_neighbor(f);
+        std::array<int, 3> expected = c;
+        expected[d] += step;
+        const bool outside = expected[d] < 0 || expected[d] >= n_cells[d];
+        if(d == 1)
+        {
+          check(!periodic && (outside == cell->at_boundary(f)), 7);
+          if(!outside && !cell->at_boundary(f))
+          {
+            const auto neighbor = cell->neighbor(f);
+            check(neighbor->is_active() && structured(neighbor) == expected, 7);
+          }
+        }
+        else
+        {
+          expected[d] = (expected[d] + n_cells[d]) % n_cells[d];
+          check(outside == periodic && (cell->at_boundary(f) == periodic), 7);
+          if(failure == 0)
+          {
+            const auto neighbor = periodic ? cell->periodic_neighbor(f) : cell->neighbor(f);
+            check(neighbor->is_active() && structured(neighbor) == expected, 7);
+          }
+        }
+      }
+      local_cell_of_key[key(c)] = local_cells.size();
+      local_cells.push_back({c, 0, 0, {{cell->level(), cell->index()}}});
+    }
+  if(!agree())
+    return false;
+
+  // patch batches in loop order: rows in y, then z, then x
+  std::map<std::array<int, 3>, unsigned int> batch_of; // key (iy, bz, bx)
+  for(const LocalCell & c : local_cells)
+    batch_of.emplace(std::array<int, 3>{{c.index[1], c.index[2] / int(Pz), c.index[0] / int(Px)}},
+                     0);
+  batches.clear();
+  batches.resize(batch_of.size());
+  std::vector<std::array<int, 3>> batch_coordinates; // (bx, iy, bz)
+  std::vector<unsigned int>       batch_lanes(batch_of.size(), 0);
+  degree  = k;
+  n_owned = 0;
+  for(auto & [b_key, index] : batch_of)
+  {
+    index        = batch_coordinates.size();
+    Batch &   b  = batches[index];
+    const int iy = b_key[0];
+    b.n_values   = k * k * (k + (iy == 0 ? 1 : 0)) * L;
+    b.vec.fill(0);
+    b.acc.fill(0);
+    b.vec[0]   = n_owned;
+    b.row_type = iy == 0 ? 0 : (iy == 1 ? 1 : 2);
+    b.y_shape  = iy == 0 ? (n_cells[1] == 1 ? 3 : 0) : (iy + 1 == n_cells[1] ? 2 : 1);
+    n_owned += b.n_values;
+    batch_coordinates.push_back({{b_key[2], iy, b_key[1]}});
+  }
+  const auto lane_of = [](const std::array<int, 3> & c) {
+    return Px * (c[2] % int(Pz)) + c[0] % int(Px);
+  };
+  for(LocalCell & c : local_cells)
+  {
+    c.batch = batch_of[{{c.index[1], c.index[2] / int(Pz), c.index[0] / int(Px)}}];
+    c.lane  = lane_of(c.index);
+    batch_lanes[c.batch] |= 1u << c.lane;
+  }
+  const unsigned int full_mask = L == 32 ? ~0u : (1u << L) - 1u;
+
+  for(unsigned int p = 0; p < batches.size(); ++p)
+    check(batch_lanes[p] == full_mask, 9);
+  if(!agree())
+    return false;
+
+  // global numbering and exchange of the block starts with the processes
+  // having the cells as ghosts
+  global_index my_offset = 0, n_global = 0;
+  {
+    const global_index n_local = n_owned;
+    int                ierr    = MPI_Exscan(
+      &n_local, &my_offset, 1, Utilities::MPI::mpi_type_id_for_type<global_index>, MPI_SUM, comm);
+    AssertThrowMPI(ierr);
+    if(Utilities::MPI::this_mpi_process(comm) == 0)
+      my_offset = 0;
+    n_global = Utilities::MPI::sum(n_local, comm);
+  }
+  std::map<std::uint64_t, global_index> remote_blocks; // block start of remote cells
+  if(dynamic_cast<const parallel::TriangulationBase<dim> *>(&tria) != nullptr)
+    GridTools::exchange_cell_data_to_ghosts<global_index, DoFHandler<dim>>(
+      dof_handler,
+      [&](const typename DoFHandler<dim>::active_cell_iterator & cell) {
+        const LocalCell & c = local_cells[local_cell_of_key.at(key(structured(cell)))];
+        return std::optional<global_index>(my_offset + batches[c.batch].vec[0]);
+      },
+      [&](const typename DoFHandler<dim>::active_cell_iterator & cell, const global_index & block) {
+        remote_blocks[key(structured(cell))] = block;
+      });
+
+  // ghost entries: the nodes read from remote boxes (small set) and the
+  // whole blocks of these boxes (larger set)
+  std::vector<global_index> small_indices, larger_indices;
+  for(const LocalCell & c : local_cells)
+    for(int nb = 1; nb < 8; ++nb)
+    {
+      const int dx = nb & 1, dy = (nb >> 1) & 1, dz = nb >> 2;
+      if(dy && c.index[1] == 0)
+        continue;
+      const std::array<int, 3> o = shifted(c.index, -dx, -dy, -dz);
+      if(local_cell_of_key.count(key(o)))
+        continue;
+      const auto it = remote_blocks.find(key(o));
+      check(it != remote_blocks.end(), 8);
+      if(it == remote_blocks.end())
+        continue;
+      const global_index block = it->second, n_values = k * k * (k + (o[1] == 0 ? 1 : 0)) * L;
+      for(global_index i = 0; i < n_values; ++i)
+        larger_indices.push_back(block + i);
+      const global_index box = block + lane_of(o);
+      for(int i2 = dz ? 0 : 1; i2 <= (dz ? 0 : k); ++i2)
+        for(int i1 = dy ? 0 : (c.index[1] == 0 ? 0 : 1); i1 <= (dy ? 0 : k); ++i1)
+          for(int i0 = dx ? 0 : 1; i0 <= (dx ? 0 : k); ++i0)
+          {
+            const int a0 = i0 == 0 ? k : i0, a1 = dy ? k : i1, a2 = i2 == 0 ? k : i2;
+            small_indices.push_back(box + owned_index(k, a0, a1, a2, o[1] == 0) * L);
+          }
+    }
+  if(!agree())
+    return false;
+  for(auto * v : {&small_indices, &larger_indices})
+  {
+    std::sort(v->begin(), v->end());
+    v->erase(std::unique(v->begin(), v->end()), v->end());
+  }
+  IndexSet owned(n_global), small_set(n_global), larger_set(n_global);
+  owned.add_range(my_offset, my_offset + n_owned);
+  small_set.add_indices(small_indices.begin(), small_indices.end());
+  larger_set.add_indices(larger_indices.begin(), larger_indices.end());
+  partitioner_large = std::make_shared<Utilities::MPI::Partitioner>(owned, larger_set, comm);
+  {
+    auto small = std::make_shared<Utilities::MPI::Partitioner>(owned, comm);
+    small->set_ghost_indices(small_set, larger_set);
+    partitioner_small = small;
+  }
+  n_ghost_storage = larger_set.n_elements();
+  import_storage.resize_fast(partitioner_small->n_import_indices());
+  ghost_ranges.clear();
+  for(const auto & range : partitioner_small->ghost_indices_within_larger_ghost_set())
+    ghost_ranges.emplace_back(range.first, range.second);
+
+  // offsets of the neighbor blocks (local or in the ghost range)
+  const auto block_of = [&](const std::array<int, 3> & c) -> unsigned int {
+    const auto local = local_cell_of_key.find(key(c));
+    if(local != local_cell_of_key.end())
+      return batches[local_cells[local->second].batch].vec[0];
+    return n_owned + larger_set.index_within_set(remote_blocks.at(key(c)));
+  };
+  for(unsigned int p = 0; p < batches.size(); ++p)
+  {
+    const std::array<int, 3> bc   = batch_coordinates[p];
+    const std::array<int, 3> cell = {{int(Px) * bc[0], bc[1], int(Pz) * bc[2]}};
+    for(int nb = 1; nb < 8; ++nb)
+      if(!((nb & 2) && bc[1] == 0))
+        batches[p].vec[nb] = block_of(shifted(cell, -(nb & 1), -((nb >> 1) & 1), -(nb >> 2)));
+  }
+
+  // cell order of the users of the level and the mapping from the cells of
+  // the MatrixFree object
+  cell_level_index.assign(batches.size(), {});
+  for(const LocalCell & c : local_cells)
+    for(unsigned int i = 0; i < 2; ++i)
+      cell_level_index[c.batch][c.lane][i] = c.level_index[i];
+  std::map<std::uint64_t, std::pair<unsigned int, unsigned int>> mf_position;
+  mf_to_patch.assign(mf.n_cell_batches() * L, 0);
+  for(unsigned int cell = 0; cell < mf.n_cell_batches(); ++cell)
+    for(unsigned int v = 0; v < mf.n_active_entries_per_cell_batch(cell); ++v)
+    {
+      const std::array<int, 3> c  = structured(mf.get_cell_iterator(cell, v));
+      const LocalCell &        lc = local_cells[local_cell_of_key.at(key(c))];
+      mf_position[key(c)]         = {cell, v};
+      mf_to_patch[cell * L + v]   = lc.batch * L + lc.lane;
+    }
+  block_residual_chunks.assign(n_owned + 1, 0);
+
+  // geometry of the patch batches from the mapping data of the cells
+  matrix_free    = &mf;
+  factor_mass    = factor_mass_in;
+  factor_laplace = factor_laplace_in;
+  mapping_patch  = mapping_info;
+  mapping_patch.mapping_data_index.assign(batches.size(), {});
+  for(const LocalCell & c : local_cells)
+  {
+    const auto pos = mf_position.at(key(c.index));
+    mapping_patch.mapping_data_index[c.batch][c.lane] =
+      mapping_info.mapping_data_index[pos.first][pos.second];
+  }
+
+  // surrogate of the block-Jacobi preconditioner as in
+  // LaplaceOperatorFE::setup_block_inverse()
+  {
+    const auto &        shape_data    = mf.get_shape_info().data[0];
+    const unsigned int  nn            = k + 1;
+    const unsigned int  n_q_points_1d = shape_data.n_q_points_1d;
+    const unsigned int  n_q_points_2d = n_q_points_1d * n_q_points_1d;
+    std::vector<double> mass_ref(nn * nn), stiffness_ref(nn * nn);
+    for(unsigned int i = 0; i < nn; ++i)
+      for(unsigned int j = 0; j < nn; ++j)
+        for(unsigned int q = 0; q < n_q_points_1d; ++q)
+        {
+          const double w = mapping_info.quad_weights_z[q];
+          mass_ref[i * nn + j] += w * shape_data.shape_values[i * n_q_points_1d + q] *
+                                  shape_data.shape_values[j * n_q_points_1d + q];
+          stiffness_ref[i * nn + j] += w * shape_data.shape_gradients[i * n_q_points_1d + q] *
+                                       shape_data.shape_gradients[j * n_q_points_1d + q];
+        }
+    const auto make_shape = [&](const unsigned int start, const bool upper_neighbor) {
+      Shape               shape;
+      const unsigned int  n = nn - start;
+      std::vector<double> mass(n * n), laplace(n * n), values(n), vectors(n * n);
+      for(unsigned int a = 0; a < n; ++a)
+        for(unsigned int b = 0; b < n; ++b)
+        {
+          mass[a * n + b]    = mass_ref[(a + start) * nn + b + start];
+          laplace[a * n + b] = stiffness_ref[(a + start) * nn + b + start];
+        }
+      if(upper_neighbor)
+      {
+        mass[n * n - 1] += mass_ref[0];
+        laplace[n * n - 1] += stiffness_ref[0];
+      }
+      dealii::internal::TensorProductMatrixSymmetricSum::spectral_assembly<double>(
+        mass.data(), laplace.data(), n, n, values.data(), vectors.data());
+      shape.vectors.assign(vectors.begin(), vectors.end());
+      shape.values.assign(values.begin(), values.end());
+      return shape;
+    };
+    shape_xz    = make_shape(1, true);
+    shapes_y[0] = make_shape(0, true);
+    shapes_y[1] = make_shape(1, true);
+    shapes_y[2] = make_shape(1, false);
+    shapes_y[3] = make_shape(0, false);
+
+    geometry.resize_fast(4 * batches.size());
+    for(unsigned int p = 0; p < batches.size(); ++p)
+      for(unsigned int l = 0; l < L; ++l)
+      {
+        std::array<double, 3> h;
+        {
+          const unsigned int base = mapping_patch.mapping_data_index[p][l];
+          double             h0 = 0, h1 = 0, weight_sum = 0;
+          for(unsigned int q = 0; q < n_q_points_2d; ++q)
+          {
+            const double w   = mapping_info.quad_weights_xy[q];
+            const auto & jac = mapping_info.jacobians_xy[base + q];
+            h0 += w * std::sqrt(jac[0][0] * jac[0][0] + jac[1][0] * jac[1][0]);
+            h1 += w * std::sqrt(jac[0][1] * jac[0][1] + jac[1][1] * jac[1][1]);
+            weight_sum += w;
+          }
+          h = {{h0 / weight_sum,
+                h1 / weight_sum,
+                double(mapping_info.h_z_values[base / n_q_points_2d])}};
+        }
+        geometry[4 * p + 0][l] = factor_laplace / (h[0] * h[0]);
+        geometry[4 * p + 1][l] = factor_laplace / (h[1] * h[1]);
+        geometry[4 * p + 2][l] = factor_laplace / (h[2] * h[2]);
+        geometry[4 * p + 3][l] = 1. / (h[0] * h[1] * h[2]);
+      }
+  }
+
+  // permutation indices
+  {
+    const auto store = [](const std::array<int, L> & a, std::array<int, 16> & out) {
+      out.fill(0);
+      for(unsigned int l = 0; l < L; ++l)
+        out[L == 16 ? l : 2 * l] = a[l];
+    };
+    std::array<int, L> ix, iz;
+    for(unsigned int l = 0; l < L; ++l)
+    {
+      const int px = l % Px, pz = l / Px;
+      ix[l] = px > 0 ? l - 1 : L + l + Px - 1;
+      iz[l] = pz > 0 ? l - Px : L + l + (Pz - 1) * Px;
+    }
+    store(ix, index_x);
+    store(iz, index_z);
+    for(int t = 0; t < 16; ++t)
+    {
+      const int          sxi = t >> 3, szi = (t >> 2) & 1, dx = (t >> 1) & 1, dz = t & 1;
+      std::array<int, L> idx;
+      unsigned int       mask = 0;
+      for(unsigned int l = 0; l < L; ++l)
+      {
+        const int  px = l % Px, pz = l / Px;
+        const int  sx = px + sxi - int(Px) * dx, sz = pz + szi - int(Pz) * dz;
+        const bool valid = sx >= 0 && sx < int(Px) && sz >= 0 && sz < int(Pz);
+        idx[l]           = valid ? sz * Px + sx : 0;
+        mask |= (valid ? 1u : 0u) << l;
+      }
+      store(idx, write_index[t]);
+      write_mask[t] = mask;
+    }
+  }
+
+  // schedules: zeroing of the blocks at their first write in vmult(); in the
+  // block step, a block is updated within the loop (ring buffer) if all
+  // batches writing into it (its own and the upper neighbors in x, y, z) are
+  // local, at the last of them, otherwise after the compress
+  {
+    std::map<std::array<int, 3>, unsigned int> batch_at; // (bx, iy, bz)
+    for(unsigned int p = 0; p < batches.size(); ++p)
+      batch_at[batch_coordinates[p]] = p;
+    const unsigned int n = batches.size();
+    std::vector<int>   first(n, n), last(n, -1);
+    for(unsigned int t = 0; t < n; ++t)
+    {
+      const std::array<int, 3> bc = batch_coordinates[t];
+      batches[t].ring             = true;
+      for(int nb = 0; nb < 8; ++nb)
+      {
+        const int dx = nb & 1, dy = (nb >> 1) & 1, dz = nb >> 2;
+        if(bc[1] + dy >= n_cells[1])
+          continue;
+        const auto it = batch_at.find({{(bc[0] + dx) % nbx, bc[1] + dy, (bc[2] + dz) % nbz}});
+        if(it == batch_at.end())
+          batches[t].ring = false;
+        else
+        {
+          first[t] = std::min<int>(first[t], it->second);
+          last[t]  = std::max<int>(last[t], it->second);
+        }
+      }
+    }
+
+    // smallest ring size such that the lifetimes [first, last] of the
+    // blocks sharing a slot (round robin in the order of the first use) do
+    // not overlap
+    std::vector<unsigned int> ring_blocks;
+    for(unsigned int t = 0; t < n; ++t)
+      if(batches[t].ring)
+        ring_blocks.push_back(t);
+    std::sort(ring_blocks.begin(),
+              ring_blocks.end(),
+              [&](const unsigned int a, const unsigned int b) { return first[a] < first[b]; });
+    n_ring_blocks          = ring_blocks.size();
+    unsigned int ring_size = 1;
+    for(const unsigned int t : ring_blocks)
+      ring_size = std::max(ring_size, unsigned(last[t] - first[t] + 1));
+    std::vector<unsigned int> slot(n, 0);
+    for(;; ++ring_size)
+    {
+      std::vector<int> slot_last(ring_size, -1);
+      bool             ok = true;
+      for(unsigned int i = 0; i < ring_blocks.size() && ok; ++i)
+      {
+        const unsigned int t = ring_blocks[i];
+        slot[t]              = i % ring_size;
+        ok                   = first[t] > slot_last[slot[t]];
+        slot_last[slot[t]]   = last[t];
+      }
+      if(ok)
+        break;
+    }
+    const unsigned int max_block = k * k * (k + 1) * L;
+    ring.resize_fast(std::size_t(ring_size) * max_block);
+
+    std::vector<std::vector<unsigned int>> zero_at(n), complete_at(n), vmult_zero_at(n);
+    for(const unsigned int t : ring_blocks)
+    {
+      zero_at[first[t]].push_back(t);
+      complete_at[last[t]].push_back(t);
+    }
+    for(unsigned int t = 0; t < n; ++t)
+      vmult_zero_at[std::min<int>(first[t], t)].push_back(t);
+    const auto flatten = [&](const std::vector<std::vector<unsigned int>> & lists,
+                             std::vector<unsigned int> &                    index,
+                             std::vector<unsigned int> &                    list) {
+      index.assign(n + 1, 0);
+      list.clear();
+      for(unsigned int p = 0; p < n; ++p)
+      {
+        list.insert(list.end(), lists[p].begin(), lists[p].end());
+        index[p + 1] = list.size();
+      }
+    };
+    flatten(zero_at, zero_index, zero_list);
+    flatten(complete_at, complete_index, complete_list);
+    flatten(vmult_zero_at, vmult_zero_index, vmult_zero_list);
+    deferred_blocks.clear();
+    for(unsigned int t = 0; t < n; ++t)
+      if(!batches[t].ring)
+        deferred_blocks.push_back(t);
+
+    // targets of the writes in the block step
+    for(unsigned int p = 0; p < n; ++p)
+    {
+      Batch &                  b  = batches[p];
+      const std::array<int, 3> bc = batch_coordinates[p];
+      b.in_ring                   = 0;
+      for(int nb = 0; nb < 8; ++nb)
+      {
+        const int dx = nb & 1, dy = (nb >> 1) & 1, dz = nb >> 2;
+        b.acc[nb] = b.vec[nb];
+        if(dy && bc[1] == 0)
+          continue;
+        const auto it =
+          batch_at.find({{(bc[0] - dx + nbx) % nbx, bc[1] - dy, (bc[2] - dz + nbz) % nbz}});
+        if(it != batch_at.end() && batches[it->second].ring)
+        {
+          b.in_ring |= 1u << nb;
+          b.acc[nb] = slot[it->second] * max_block;
+        }
+      }
+    }
+  }
+  accumulation.reinit(partitioner_large);
+  return true;
+}
+
+} // namespace LaplaceOperator

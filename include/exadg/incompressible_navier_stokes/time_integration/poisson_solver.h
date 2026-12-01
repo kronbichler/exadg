@@ -290,11 +290,11 @@ public:
   {
     const bool has_ghosts = solution.has_ghost_elements();
     if(!has_ghosts)
-      solution.update_ghost_values();
+      operator_fine.update_ghost_values(solution);
     dst = 0;
     restrict_cells<true>(dst, solution, &rhs);
     if(!has_ghosts)
-      solution.zero_out_ghost_values();
+      operator_fine.zero_out_ghost_values(solution);
   }
 
   const LaplaceOperatorFE<dim, Number> &
@@ -502,12 +502,14 @@ public:
     // search, whose result is the global index of cells queried from the
     // process owing those cells, and the respective reference coordinates,
     // which we use for the computation of the interpolation matrix.
-    const auto &            mf      = operator_coarse.get_matrix_free();
-    const auto &            mf_fine = operator_fine.get_matrix_free();
+    const auto & mf = operator_coarse.get_matrix_free();
+    // the fine cells in the order of the cell batches of the fine operator
+    // (the patch batches with its patch layout)
+    const auto &            mf_fine = operator_fine;
     std::vector<Point<dim>> cell_centers;
     cell_centers.reserve(mf_fine.n_cell_batches() * n_lanes);
     for(unsigned int c = 0; c < mf_fine.n_cell_batches(); ++c)
-      for(unsigned int v = 0; v < mf_fine.n_active_entries_per_cell_batch(c); ++v)
+      for(unsigned int v = 0; v < mf_fine.n_active_lanes(c); ++v)
         cell_centers.push_back(mf_fine.get_cell_iterator(c, v)->center());
 
     Utilities::MPI::RemotePointEvaluation<dim> point_eval_cache;
@@ -582,7 +584,7 @@ public:
     first_contribution_lanes.assign(mf_fine.n_cell_batches(), 0);
     std::vector<bool> ghost_cell_touched(partitioner_coarse_cells->n_ghost_indices(), false);
     for(unsigned int c = 0; c < mf_fine.n_cell_batches(); ++c)
-      for(unsigned int v = 0; v < mf_fine.n_active_entries_per_cell_batch(c); ++v, ++count)
+      for(unsigned int v = 0; v < mf_fine.n_active_lanes(c); ++v, ++count)
       {
         const auto & item        = indices_of_needed_cells[count];
         unsigned int local_index = partitioner_coarse_cells->global_to_local(item.first);
@@ -751,8 +753,7 @@ public:
 
     const unsigned int size_fine =
       operator_fine.get_matrix_free().get_dof_handler().get_fe().degree + 1;
-    const unsigned int n_cell_batches =
-      fine_dof_indices.size() / n_lanes / Utilities::pow(std::min(3u, size_fine), dim);
+    const unsigned int n_cell_batches = operator_fine.n_cell_batches();
     for(unsigned int cell = 0; cell < n_cell_batches; ++cell)
     {
       if(size_fine == 2)
@@ -811,10 +812,10 @@ public:
     dst                   = 0;
     const bool has_ghosts = solution.has_ghost_elements();
     if(!has_ghosts)
-      solution.update_ghost_values();
+      operator_fine.update_ghost_values(solution);
     restrict_cells<true>(dst, solution, &rhs);
     if(!has_ghosts)
-      solution.zero_out_ghost_values();
+      operator_fine.zero_out_ghost_values(solution);
   }
 
   const LaplaceOperatorFE<dim, Number> &
@@ -832,9 +833,8 @@ private:
   {
     const unsigned int size_fine =
       operator_fine.get_matrix_free().get_dof_handler().get_fe().degree + 1;
-    const unsigned int n_cell_batches = fine_dof_indices.size() / n_lanes /
-                                        Utilities::pow(std::min<unsigned int>(3u, size_fine), dim);
-    PhaseTimer<6> timer(time_restriction);
+    const unsigned int n_cell_batches = operator_fine.n_cell_batches();
+    PhaseTimer<6>      timer(time_restriction);
     ++n_restrictions;
     if(barrier_before_transfer)
     {
@@ -1077,9 +1077,7 @@ private:
     // maximum with the average per process and per node.
     double aligned_load = 0;
     for(unsigned int c = 0; c < interpolation_index_of_cells.size(); ++c)
-      for(unsigned int v = 0;
-          v < operator_fine.get_matrix_free().n_active_entries_per_cell_batch(c);
-          ++v)
+      for(unsigned int v = 0; v < operator_fine.n_active_lanes(c); ++v)
       {
         unsigned int n_children = 1;
         for(unsigned int d = 0; d < dim; ++d)
@@ -1599,6 +1597,8 @@ private:
           if(indices[i * n_lanes + v] != numbers::invalid_unsigned_int)
             dst.local_element(indices[i * n_lanes + v]) += tmp[i][v];
     }
+    else if(operator_fine.uses_patch_layout())
+      operator_fine.template distribute_local_to_global_owned<size_fine - 1>(cell, tmp, dst);
     else
       operator_fine.template distribute_local_to_global_compressed<size_fine - 1, size_fine, 1>(
         dst, fine_dof_indices, all_indices_unconstrained, cell, {}, true, tmp);
@@ -1629,6 +1629,8 @@ private:
                         (residual ? *rhs : src).local_element(indices[i * n_lanes + v]) :
                         Number(0);
     }
+    else if(operator_fine.uses_patch_layout())
+      operator_fine.template read_dof_values_owned<size_fine - 1>(cell, residual ? *rhs : src, tmp);
     else
       operator_fine.template read_dof_values_compressed<size_fine - 1, size_fine, 1>(
         residual ? *rhs : src, fine_dof_indices, all_indices_unconstrained, cell, {}, true, tmp);
@@ -1818,6 +1820,9 @@ public:
                                   level_constraints[level],
                                   cell_vectorization_category,
                                   dealii::QGauss<1>(dof_h.get_fe().degree + 1));
+      // before the transfer, which takes the layout of the fine level
+      if(level == max_level)
+        setup_patch_layout(false);
 
       // initialize transfer operator
       if(level >= coarse_triangulations.size())
@@ -1979,6 +1984,9 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
                                 level < max_level ? manual_vectorization_category :
                                                     cell_vectorization_category,
                                 dealii::QGauss<1>(dof_h.get_fe().degree + 1));
+      // before the transfer, which takes the layout of the fine level
+      if(level == max_level)
+        setup_patch_layout(n_final_geometric_levels > 0);
 
       // initialize transfer operator
       if(level > 0)
@@ -2060,6 +2068,25 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
     }
 
     reinit_smoothers_and_dg(mapping_fine, dof_handler, ip_factor, cell_vectorization_category);
+  }
+
+  // Switch the finest FE level to the x-z patch layout with
+  // SolverSettingsExtruded::fe_patch_layout, see fe_patch_integration_plan.md;
+  // only supported with the geometric transfer to the next coarser level
+  void
+  setup_patch_layout(const bool geometric_transfer_below)
+  {
+    if(!settings.fe_patch_layout)
+      return;
+    std::string message = "needs a geometric transfer below the finest level";
+    const bool  success =
+      geometric_transfer_below &&
+      mg_matrices[max_level].setup_patch_layout(level_constraints[max_level], message);
+    if(not this->is_test && Utilities::MPI::this_mpi_process(MPI_COMM_WORLD) == 0)
+      std::cout << "Pressure MG FE level " << max_level << ": x-z patch layout "
+                << (success ? "enabled" :
+                              "not supported (" + message + "), using the default operator")
+                << std::endl;
   }
 
   // Set up the constraints of a level, after renumbering the DoFs with
@@ -2265,7 +2292,7 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
       mg_matrices[level].initialize_dof_vector(rhs[level]);
 
       dealii::internal::set_initial_guess(rhs[level]);
-      make_zero_mean(mg_matrices[level].get_matrix_free().get_constrained_dofs(), rhs[level]);
+      make_zero_mean(mg_matrices[level].get_constrained_dofs(), rhs[level]);
       if(level_block_jacobi)
       {
         struct BlockInverse
@@ -2339,8 +2366,7 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
       if(level == min_level)
       {
         const unsigned int n_unconstrained_dofs =
-          rhs[level].locally_owned_size() -
-          mg_matrices[level].get_matrix_free().get_constrained_dofs().size();
+          rhs[level].locally_owned_size() - mg_matrices[level].get_constrained_dofs().size();
         factor_for_zero_mean_with_constraints_l0 =
           mg_matrices[level].m() /
           dealii::Utilities::MPI::sum(n_unconstrained_dofs, rhs[level].get_mpi_communicator());
@@ -2360,6 +2386,22 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
     dg_matrix.set_penalty_parameters(ip_factor);
     dg_matrix.set_prolongation_settings(settings.dg_prolongation_lane_wise,
                                         settings.dg_prolongation_lookahead);
+    // with the patch layout of the finest FE level, a DG operator with the
+    // cells in the order of the FE patch batches for the residual
+    // restriction and the prolongation
+    if(mg_matrices[max_level].uses_patch_layout())
+    {
+      const auto & order = mg_matrices[max_level].get_patch_layout().get_cell_level_index();
+      dg_matrix_fe_order.reinit(mapping_fine,
+                                dof_handler,
+                                empty_constraints,
+                                cell_vectorization_category,
+                                dealii::QGauss<1>(dof_handler.get_fe().degree + 1),
+                                this->is_test,
+                                MPI_COMM_SELF,
+                                &order);
+      dg_matrix_fe_order.set_penalty_parameters(ip_factor);
+    }
     {
       typename SmootherTypeDG::AdditionalData smoother_data_dg;
       smoother_data_dg.preconditioner = std::make_shared<SmootherPreconditionerType>();
@@ -2627,7 +2669,7 @@ private:
           Utilities::MPI::max(mg_matrices[level + 1].has_hanging_nodes() ? 1 : 0, MPI_COMM_WORLD) ==
           1;
         const types::global_dof_index n_constrained = Utilities::MPI::sum<types::global_dof_index>(
-          mg_matrices[level + 1].get_matrix_free().get_constrained_dofs().size(), MPI_COMM_WORLD);
+          mg_matrices[level + 1].get_constrained_dofs().size(), MPI_COMM_WORLD);
         if(Utilities::MPI::this_mpi_process(MPI_COMM_WORLD) == 0)
           std::cout << "Fused residual restriction to level " << level << ": |separate| = " << norm
                     << ", |fused - separate| / |separate| = " << error / norm
@@ -2656,10 +2698,10 @@ private:
     timings.back()[1] += time.wall_time();
     time.restart();
 
-    dg_matrix.vmult_residual_and_restrict_to_fe(src_rhs,
-                                                solution,
-                                                mg_matrices[max_level],
-                                                rhs[max_level]);
+    get_dg_matrix_for_transfer().vmult_residual_and_restrict_to_fe(src_rhs,
+                                                                   solution,
+                                                                   mg_matrices[max_level],
+                                                                   rhs[max_level]);
     timings.back()[0] += time.wall_time();
     time.restart();
 
@@ -2691,11 +2733,11 @@ private:
 
     // coarse solver, taking into account zero mean
     make_zero_mean(factor_for_zero_mean_with_constraints_l0,
-                   mg_matrices[min_level].get_matrix_free().get_constrained_dofs(),
+                   mg_matrices[min_level].get_constrained_dofs(),
                    rhs[min_level]);
     mg_smoother[min_level].vmult(solution_update[min_level], rhs[min_level]);
     make_zero_mean(factor_for_zero_mean_with_constraints_l0,
-                   mg_matrices[min_level].get_matrix_free().get_constrained_dofs(),
+                   mg_matrices[min_level].get_constrained_dofs(),
                    solution_update[min_level]);
     timings[min_level][1] += time.wall_time();
     time.restart();
@@ -2719,13 +2761,24 @@ private:
     }
     else
     {
-      dg_matrix.prolongate_and_add(solution, solution_update[max_level], mg_matrices[max_level]);
+      get_dg_matrix_for_transfer().prolongate_and_add(solution,
+                                                      solution_update[max_level],
+                                                      mg_matrices[max_level]);
       timings.back()[3] += time.wall_time();
       time.restart();
 
       mg_smoother_dg.step(solution, src_rhs);
       timings.back()[1] += time.wall_time();
     }
+  }
+
+  // The DG operator for the residual restriction and the separate
+  // prolongation: with the patch layout of the finest FE level, the one in
+  // the order of the FE patch batches
+  const MatrixTypeDG &
+  get_dg_matrix_for_transfer() const
+  {
+    return mg_matrices[max_level].uses_patch_layout() ? dg_matrix_fe_order : dg_matrix;
   }
 
   // Add the prolongation of fe_correction to solution and run the DG
@@ -2764,6 +2817,13 @@ private:
     const MPI_Comm     comm          = MPI_COMM_WORLD;
     const unsigned int n_repetitions = std::max(1u, settings.benchmark_dg_prolongation);
     const auto &       fe            = mg_matrices[max_level];
+    if(fe.uses_patch_layout())
+    {
+      if(Utilities::MPI::this_mpi_process(comm) == 0)
+        std::cout << "DG prolongation kernel benchmark not available with the FE patch layout"
+                  << std::endl;
+      return;
+    }
     AssertThrow(Utilities::MPI::max(fe.has_hanging_nodes() ? 1 : 0, comm) == 0,
                 ExcMessage("The scalar variant does not support hanging nodes"));
     VectorType e, dg_initial, dg;
@@ -2773,7 +2833,7 @@ private:
     std::uniform_real_distribution<Number> dist(-1., 1.);
     for(unsigned int i = 0; i < e.locally_owned_size(); ++i)
       e.local_element(i) = dist(gen);
-    for(const unsigned int i : fe.get_matrix_free().get_constrained_dofs())
+    for(const unsigned int i : fe.get_constrained_dofs())
       e.local_element(i) = 0;
     for(unsigned int i = 0; i < dg_initial.locally_owned_size(); ++i)
       dg_initial.local_element(i) = dist(gen);
@@ -2824,7 +2884,10 @@ private:
   void
   setup_fused_dg_prolongation() const
   {
-    fused_dg_prolongation = settings.fused_dg_prolongation;
+    // with the patch layout of the finest FE level, the prolongation runs
+    // separately in the order of the FE patch batches
+    fused_dg_prolongation =
+      settings.fused_dg_prolongation && !mg_matrices[max_level].uses_patch_layout();
     if(!fused_dg_prolongation || !settings.check_fused_dg_prolongation)
       return;
 
@@ -2841,7 +2904,7 @@ private:
     }
     for(unsigned int i = 0; i < e.locally_owned_size(); ++i)
       e.local_element(i) = dist(gen);
-    for(const unsigned int i : mg_matrices[max_level].get_matrix_free().get_constrained_dofs())
+    for(const unsigned int i : mg_matrices[max_level].get_constrained_dofs())
       e.local_element(i) = 0;
     x_fused = x_separate;
 
@@ -2891,6 +2954,10 @@ private:
   dealii::MGLevelObject<MatrixType>                        mg_matrices;
 
   MatrixTypeDG dg_matrix;
+
+  // with the patch layout of the finest FE level: the DG operator with the
+  // cell batches of the FE patch batches
+  MatrixTypeDG dg_matrix_fe_order;
 
   SmootherType                        mg_coarse_grid_smoother;
   dealii::MGLevelObject<SmootherType> mg_smoother;
