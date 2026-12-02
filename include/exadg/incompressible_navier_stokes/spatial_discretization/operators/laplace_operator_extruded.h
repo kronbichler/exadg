@@ -7465,9 +7465,7 @@ private:
   void
   integrate_cell_in_place(VectorizedArray<Number> * values) const
   {
-    constexpr unsigned int          n_points_1d = nn;
-    constexpr unsigned int          n_points_2d = n_points_1d * n_points_1d;
-    VectorizedArray<Number>         plane[n_points_2d];
+    constexpr unsigned int          n_points_2d = nn * nn;
     const Number * DEAL_II_RESTRICT shape_data = shape_info.data[0].shape_values_eo.data();
     if(collocated)
       return;
@@ -7476,7 +7474,7 @@ private:
         internal::apply_matrix_vector_product<internal::evaluate_evenodd,
                                               internal::EvaluatorQuantity::value,
                                               nn,
-                                              n_points_1d,
+                                              nn,
                                               n_points_2d,
                                               n_points_2d,
                                               false,
@@ -7484,28 +7482,26 @@ private:
     for(unsigned int i_z = 0; i_z < (dim > 2 ? nn : 1); ++i_z)
     {
       VectorizedArray<Number> * out_z = values + i_z * n_points_2d;
-      for(unsigned int i_x = 0; i_x < n_points_1d; ++i_x)
+      for(unsigned int i_x = 0; i_x < nn; ++i_x)
         internal::apply_matrix_vector_product<internal::evaluate_evenodd,
                                               internal::EvaluatorQuantity::value,
                                               nn,
-                                              n_points_1d,
-                                              n_points_1d,
-                                              n_points_1d,
+                                              nn,
+                                              nn,
+                                              nn,
                                               false,
                                               false>(shape_data, out_z + i_x, out_z + i_x);
       for(unsigned int i_y = 0; i_y < nn; ++i_y)
         internal::apply_matrix_vector_product<internal::evaluate_evenodd,
                                               internal::EvaluatorQuantity::value,
                                               nn,
-                                              n_points_1d,
+                                              nn,
                                               1,
                                               1,
                                               false,
                                               false>(shape_data,
-                                                     out_z + i_y * n_points_1d,
-                                                     plane + i_y * nn);
-      for(unsigned int i = 0; i < n_points_2d; ++i)
-        out_z[i] = plane[i];
+                                                     out_z + i_y * nn,
+                                                     out_z + i_y * nn);
     }
   }
 
