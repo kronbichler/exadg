@@ -1448,16 +1448,17 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
     // reduction model is tracked by an exponential average with weight
     // 'chebyshev_offset_weight', and we subtract 'chebyshev_offset_margin'
     // standard deviations as safety.
-    constexpr double chebyshev_target_failure_rate = 0.1;
-    constexpr double chebyshev_controller_gain     = 0.05;
-    constexpr double chebyshev_offset_weight       = 0.1;
-    constexpr double chebyshev_offset_margin       = 0.5;
-    constexpr double chebyshev_min_offset          = 0.;
-    constexpr double chebyshev_max_offset          = 1.;
+    constexpr double chebyshev_controller_gain = 0.05;
+    constexpr double chebyshev_offset_weight   = 0.1;
+    constexpr double chebyshev_offset_margin   = 0.5;
+    constexpr double chebyshev_min_offset      = 0.;
+    constexpr double chebyshev_max_offset      = 1.;
 
-    double chebyshev_rate   = 0;
-    double lower_eigenvalue = 0;
-    double solve_time       = 0;
+    double              chebyshev_rate   = 0;
+    double              lower_eigenvalue = 0;
+    double              solve_time       = 0;
+    MomentumSolveRecord record;
+    record.step = this->get_time_step_number();
     if(try_chebyshev_solver)
     {
       // The lower end of the interval is the analytical lower bound of the
@@ -1467,6 +1468,8 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
       lower_eigenvalue = std::min(std::max(momentum_min_eigenvalue_factor, 1.) * min_eig_estimate,
                                   0.5 * upper_eigenvalue);
       momentum_solver_chebyshev->set_eigenvalue_range(lower_eigenvalue, upper_eigenvalue);
+      record.kappa  = upper_eigenvalue / lower_eigenvalue;
+      record.factor = lower_eigenvalue / min_eig_estimate;
 
       // The error formula for the Chebyshev iteration from the book by Varga,
       // Matrix Iterative Analysis, Chapter 5, page 156, formula (5.27), gives
@@ -1507,6 +1510,8 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
       solve_time += elapsed_time;
       stat_momentum_time_solve_chebyshev.add_sample(elapsed_time);
       stat_momentum_iterations_cheby.add_sample(n_iterations);
+      record.degree         = n_iterations;
+      record.time_chebyshev = elapsed_time;
       timer2.restart();
     }
     else
@@ -1546,6 +1551,16 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
       // they are not used for the offset, because otherwise the offset would
       // absorb a too narrow interval by more iterations.
       const bool interval_too_narrow = need_cg_solver || !(observed_offset >= chebyshev_min_offset);
+
+      record.offset   = observed_offset;
+      record.narrow   = interval_too_narrow;
+      record.fallback = need_cg_solver;
+      record.diverged = chebyshev_diverged;
+      record.surplus =
+        reached_residual > 0 ?
+          std::log(absolute_residual_target / reached_residual) / chebyshev_rate + 1. :
+          std::numeric_limits<double>::infinity();
+      record.accepted = !need_cg_solver && record.surplus < 0;
 
       // Adapt the lower end of the interval such that the rate of solves with
       // the above evidence approaches the target rate: increase the factor
@@ -1683,8 +1698,12 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
       const double elapsed_time = timer2.wall_time();
       solve_time += elapsed_time;
       stat_momentum_time_solve_cg.add_sample(elapsed_time);
+      record.cg_iterations = control.last_step();
+      record.time_cg       = elapsed_time;
       timer2.restart();
     }
+    if(this->param.solver_data_momentum.linear_solver == LinearSolver::Chebyshev)
+      record_momentum_solve(record);
 
     /*
      * VI. Add computed solution update to the high-precision vector to
@@ -2465,6 +2484,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::print_iterations() const
       "x) [s]",
     25,
     &this->mpi_comm);
+  print_chebyshev_statistics();
   if(!ig_diagnostic_ratio.empty())
   {
     const unsigned int n = ig_diagnostic_history.size();
@@ -2478,6 +2498,213 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::print_iterations() const
                                               25);
   }
   this->pcout << std::endl;
+}
+
+
+
+template<int dim, typename Number>
+void
+TimeIntBDFConsistentSplittingExtruded<dim, Number>::ChebyshevWindow::merge(
+  const ChebyshevWindow & other)
+{
+  first_step = std::min(first_step, other.first_step);
+  last_step  = std::max(last_step, other.last_step);
+  n_solves += other.n_solves;
+  n_accepted += other.n_accepted;
+  n_fallback += other.n_fallback;
+  n_diverged += other.n_diverged;
+  n_narrow += other.n_narrow;
+  sum_degree += other.sum_degree;
+  sum_fallback_cg += other.sum_fallback_cg;
+  sum_wasted += other.sum_wasted;
+  sum_surplus += other.sum_surplus;
+  sum_log_kappa += other.sum_log_kappa;
+  sum_log_factor += other.sum_log_factor;
+  time_chebyshev += other.time_chebyshev;
+  time_fallback += other.time_fallback;
+  n_refresh += other.n_refresh;
+  sum_refresh_cg += other.sum_refresh_cg;
+  time_refresh += other.time_refresh;
+}
+
+
+
+template<int dim, typename Number>
+void
+TimeIntBDFConsistentSplittingExtruded<dim, Number>::record_momentum_solve(
+  const MomentumSolveRecord & record)
+{
+  // start a new window after 'chebyshev_window_steps' time steps, and merge
+  // pairs of windows to keep at most 16 of them
+  constexpr unsigned int max_windows = 16;
+  if(chebyshev_windows.empty() ||
+     record.step >= chebyshev_windows.back().first_step + chebyshev_window_steps)
+  {
+    if(chebyshev_windows.size() == max_windows)
+    {
+      for(unsigned int i = 0; i < max_windows / 2; ++i)
+      {
+        chebyshev_windows[i] = chebyshev_windows[2 * i];
+        chebyshev_windows[i].merge(chebyshev_windows[2 * i + 1]);
+      }
+      chebyshev_windows.resize(max_windows / 2);
+      chebyshev_window_steps *= 2;
+    }
+    if(chebyshev_windows.empty() ||
+       record.step >= chebyshev_windows.back().first_step + chebyshev_window_steps)
+      chebyshev_windows.emplace_back();
+  }
+
+  ChebyshevWindow & window = chebyshev_windows.back();
+  window.first_step        = std::min(window.first_step, record.step);
+  window.last_step         = std::max(window.last_step, record.step);
+  if(record.degree > 0)
+  {
+    // the estimate of the surplus is only meaningful for a converging
+    // iteration; iterations that a perfect prediction would have saved
+    const double surplus = std::min<double>(record.surplus, record.degree);
+    ++window.n_solves;
+    window.n_accepted += record.accepted;
+    window.n_fallback += record.fallback;
+    window.n_diverged += record.diverged;
+    window.n_narrow += record.narrow;
+    window.sum_degree += record.degree;
+    window.sum_surplus += surplus;
+    if(!record.fallback && surplus >= 1.)
+      window.sum_wasted += static_cast<unsigned long>(surplus);
+    window.sum_log_kappa += std::log(record.kappa);
+    window.sum_log_factor += std::log(record.factor);
+    window.time_chebyshev += record.time_chebyshev;
+    if(record.fallback)
+    {
+      window.sum_fallback_cg += record.cg_iterations;
+      window.time_fallback += record.time_cg;
+    }
+
+    if(chebyshev_degree_counts.size() <= record.degree)
+      chebyshev_degree_counts.resize(record.degree + 1, {{0, 0}});
+    ++chebyshev_degree_counts[record.degree][0];
+    chebyshev_degree_counts[record.degree][1] += record.fallback;
+
+    // bins: < -1, [-1, 0), [0, 1), [1, 2), [2, 3), [3, 5), >= 5
+    const std::array<double, 6> limits = {{-1., 0., 1., 2., 3., 5.}};
+    ++chebyshev_surplus_histogram[std::upper_bound(limits.begin(), limits.end(), surplus) -
+                                  limits.begin()];
+
+    if(std::isfinite(record.offset))
+      stat_chebyshev_offset[(record.degree - 1) % 2].add_sample(record.offset);
+  }
+  else if(record.cg_iterations > 0)
+  {
+    ++window.n_refresh;
+    window.sum_refresh_cg += record.cg_iterations;
+    window.time_refresh += record.time_cg;
+  }
+}
+
+
+
+template<int dim, typename Number>
+void
+TimeIntBDFConsistentSplittingExtruded<dim, Number>::print_chebyshev_statistics() const
+{
+  ChebyshevWindow total;
+  for(const ChebyshevWindow & window : chebyshev_windows)
+    total.merge(window);
+  if(total.n_solves == 0)
+    return;
+
+  const auto percent = [](const double part, const double whole) {
+    return whole > 0 ? 100. * part / whole : 0.;
+  };
+  const auto ms_per_iteration = [](const double time, const double iterations) {
+    return iterations > 0 ? 1e3 * time / iterations : 0.;
+  };
+
+  std::ostream & out = this->pcout.get_stream();
+  if(!this->pcout.is_active())
+    return;
+  const std::ios::fmtflags flags(out.flags());
+  const std::streamsize    precision = out.precision();
+  out << std::fixed << std::setprecision(1);
+
+  out << "  Chebyshev solver of momentum step: " << total.n_solves << " solves, " << total.n_refresh
+      << " CG-only solves (start, every 64th step, after divergence)" << std::endl;
+  out << "    outcome: "
+      << percent(total.n_solves - total.n_accepted - total.n_fallback, total.n_solves)
+      << "% reach the target, " << percent(total.n_accepted, total.n_solves)
+      << "% miss it without CG fallback, " << percent(total.n_fallback, total.n_solves)
+      << "% CG fallback (" << total.n_diverged << " diverged), "
+      << percent(total.n_narrow, total.n_solves) << "% evidence of a too narrow interval (target "
+      << 100. * chebyshev_target_failure_rate << "%)" << std::endl;
+  out << "    iterations: Chebyshev " << total.sum_degree << " (estimated surplus "
+      << percent(total.sum_wasted, total.sum_degree) << "%), CG after fallback "
+      << total.sum_fallback_cg << ", CG only " << total.sum_refresh_cg << std::endl;
+  out << "    time per iteration [ms]: Chebyshev " << std::setprecision(3)
+      << ms_per_iteration(total.time_chebyshev, total.sum_degree) << ", CG after fallback "
+      << ms_per_iteration(total.time_fallback, total.sum_fallback_cg) << ", CG only "
+      << ms_per_iteration(total.time_refresh, total.sum_refresh_cg) << std::setprecision(1)
+      << "; share of momentum solve time: fallbacks "
+      << percent(total.time_fallback,
+                 total.time_chebyshev + total.time_fallback + total.time_refresh)
+      << "%, CG only "
+      << percent(total.time_refresh,
+                 total.time_chebyshev + total.time_fallback + total.time_refresh)
+      << "%" << std::endl;
+  out << std::setprecision(3);
+  for(unsigned int p = 0; p < 2; ++p)
+    if(stat_chebyshev_offset[p].get_n_samples() > 0)
+      out << "    offset c, " << (p == 0 ? "odd " : "even") << " degree: observed mean "
+          << stat_chebyshev_offset[p].get_mean() << " range [" << stat_chebyshev_offset[p].get_min()
+          << ", " << stat_chebyshev_offset[p].get_max() << "], model at end "
+          << momentum_chebyshev_offset_mean[p] << " +- "
+          << std::sqrt(momentum_chebyshev_offset_variance[p]) << std::endl;
+
+  out << std::setprecision(1);
+  out << "    surplus iterations of final iterate (estimate, < 0: target missed):" << std::endl
+      << "     ";
+  const std::array<std::string, 7> bin_names = {
+    {"< -1", "-1..0", "0..1", "1..2", "2..3", "3..5", ">= 5"}};
+  for(unsigned int b = 0; b < bin_names.size(); ++b)
+    out << std::setw(8) << bin_names[b];
+  out << std::endl << "     ";
+  for(unsigned int b = 0; b < bin_names.size(); ++b)
+    out << std::setw(7) << percent(chebyshev_surplus_histogram[b], total.n_solves) << "%";
+  out << std::endl;
+
+  out << "    degree (solves, % CG fallback):";
+  for(unsigned int d = 0; d < chebyshev_degree_counts.size(); ++d)
+    if(chebyshev_degree_counts[d][0] > 0)
+      out << " " << d << " (" << chebyshev_degree_counts[d][0] << ", "
+          << percent(chebyshev_degree_counts[d][1], chebyshev_degree_counts[d][0]) << ")";
+  out << std::endl;
+
+  out << "    time steps      solves  degree  fallb%  narrow%  surplus  kappa  factor  CG-only  "
+      << "ms/it" << std::endl;
+  for(const ChebyshevWindow & w : chebyshev_windows)
+  {
+    std::ostringstream steps;
+    steps << w.first_step << "-" << w.last_step;
+    out << "    " << std::setw(13) << std::left << steps.str() << std::right << std::setw(8)
+        << w.n_solves;
+    if(w.n_solves > 0)
+      out << std::setw(8) << double(w.sum_degree) / w.n_solves << std::setw(8)
+          << percent(w.n_fallback, w.n_solves) << std::setw(9) << percent(w.n_narrow, w.n_solves)
+          << std::setw(9) << w.sum_surplus / w.n_solves << std::setw(7)
+          << std::exp(w.sum_log_kappa / w.n_solves) << std::setw(8) << std::setprecision(2)
+          << std::exp(w.sum_log_factor / w.n_solves) << std::setprecision(1);
+    else
+      out << std::setw(57) << "";
+    out << std::setw(9);
+    if(w.n_refresh > 0)
+      out << double(w.sum_refresh_cg) / w.n_refresh;
+    else
+      out << "-";
+    out << std::setw(7) << std::setprecision(2) << ms_per_iteration(w.time_chebyshev, w.sum_degree)
+        << std::setprecision(1) << std::endl;
+  }
+  out.flags(flags);
+  out.precision(precision);
 }
 
 

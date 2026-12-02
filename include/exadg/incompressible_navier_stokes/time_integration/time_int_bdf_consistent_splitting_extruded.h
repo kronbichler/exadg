@@ -28,6 +28,8 @@
 // ExaDG
 #include <exadg/incompressible_navier_stokes/time_integration/time_int_bdf.h>
 
+#include <array>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -288,6 +290,63 @@ private:
   std::array<double, 2>     momentum_chebyshev_offset_mean;
   std::array<double, 2>     momentum_chebyshev_offset_variance;
   std::pair<double, double> momentum_eigenvalue_range_mass;
+
+  // Fraction of Chebyshev solves of the momentum step that the adaptation
+  // of the lower end of the interval aims at for solves that fail or show
+  // signs of eigenvalues below the interval, see momentum_step()
+  static constexpr double chebyshev_target_failure_rate = 0.1;
+
+  // Diagnostics of the momentum solver with Chebyshev, accumulated during
+  // the run (independent of its length) and printed in print_iterations().
+  // One record per time step, see record_momentum_solve().
+  struct MomentumSolveRecord
+  {
+    unsigned int step;
+    // Chebyshev solve (degree > 0) and its outcome
+    unsigned int degree = 0;
+    // estimated number of iterations the final Chebyshev iterate is ahead of
+    // the target, log(target / residual) / rate + 1 with the residual before
+    // the last iteration (negative: target missed)
+    double surplus        = 0;
+    double kappa          = 0;
+    double factor         = 0;
+    double offset         = std::numeric_limits<double>::quiet_NaN();
+    bool   accepted       = false; // target missed, but no CG fallback
+    bool   fallback       = false; // CG after Chebyshev
+    bool   diverged       = false;
+    bool   narrow         = false; // evidence for eigenvalues below the interval
+    double time_chebyshev = 0;
+    // CG solve after Chebyshev (fallback) or instead of Chebyshev (refresh)
+    unsigned int cg_iterations = 0;
+    double       time_cg       = 0;
+  };
+  void
+  record_momentum_solve(const MomentumSolveRecord & record);
+  void
+  print_chebyshev_statistics() const;
+
+  // sums over a range of time steps, merged pairwise when the number of
+  // windows would exceed a fixed limit, so the output stays short
+  struct ChebyshevWindow
+  {
+    unsigned int  first_step = dealii::numbers::invalid_unsigned_int, last_step = 0;
+    unsigned int  n_solves = 0, n_accepted = 0, n_fallback = 0, n_diverged = 0, n_narrow = 0;
+    unsigned long sum_degree = 0, sum_fallback_cg = 0, sum_wasted = 0;
+    double        sum_surplus = 0, sum_log_kappa = 0, sum_log_factor = 0;
+    double        time_chebyshev = 0, time_fallback = 0;
+    unsigned int  n_refresh      = 0;
+    unsigned long sum_refresh_cg = 0;
+    double        time_refresh   = 0;
+
+    void
+    merge(const ChebyshevWindow & other);
+  };
+  std::vector<ChebyshevWindow> chebyshev_windows;
+  unsigned int                 chebyshev_window_steps = 128;
+  // number of solves and fallbacks by degree, and histogram of the surplus
+  std::vector<std::array<unsigned long, 2>>     chebyshev_degree_counts;
+  std::array<unsigned long, 7>                  chebyshev_surplus_histogram = {};
+  std::array<Utilities::StatisticalQuantity, 2> stat_chebyshev_offset;
 
   double factor_cfl;
 

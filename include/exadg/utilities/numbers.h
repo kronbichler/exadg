@@ -135,6 +135,18 @@ struct StatisticalQuantity
     return n_samples;
   }
 
+  double
+  get_min() const
+  {
+    return min_value;
+  }
+
+  double
+  get_max() const
+  {
+    return max_value;
+  }
+
   template<typename StreamType>
   void
   print_statistics(StreamType &        stream,
