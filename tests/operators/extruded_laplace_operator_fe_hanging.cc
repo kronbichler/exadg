@@ -102,6 +102,10 @@ test(const unsigned int degree, const unsigned int n_refinements)
     dealii::DoFRenumbering::matrix_free_data_locality(dof_handler, constraints, mf_data);
   }
   make_constraints();
+  // constrained DoFs at the end of the locally owned range, as on the
+  // multigrid levels
+  if(LaplaceOperator::renumber_constrained_dofs_to_end(dof_handler, constraints))
+    make_constraints();
 
   pcout << "FE degree " << degree << ", " << number_name<Number>() << ", "
         << tria.n_global_active_cells() << " cells, " << dof_handler.n_dofs() << " DoFs"
@@ -290,6 +294,8 @@ test(const unsigned int degree, const unsigned int n_refinements)
     if(supported && supported_embedded)
       check_embedded_block_inverse_fe(pcout, op);
   }
+  check_eliminated_constraints<LaplaceOperator::LaplaceOperatorFE<dim, Number>>(
+    pcout, *mapping, dof_handler, constraints, cell_vectorization_category, true);
   pcout << std::endl;
 }
 

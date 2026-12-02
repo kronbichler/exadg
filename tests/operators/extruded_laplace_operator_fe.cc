@@ -93,6 +93,10 @@ test(const unsigned int degree, const unsigned int n_refinements, const bool car
                                                   cell_vectorization_category,
                                                   0.5);
   make_constraints();
+  // constrained DoFs at the end of the locally owned range, as on the
+  // multigrid levels
+  if(LaplaceOperator::renumber_constrained_dofs_to_end(dof_handler, constraints))
+    make_constraints();
 
   pcout << (cartesian ? "Cartesian mesh, " : "") << "FE degree " << degree << ", "
         << number_name<Number>() << ", " << tria.n_global_active_cells() << " cells, "
@@ -213,6 +217,8 @@ test(const unsigned int degree, const unsigned int n_refinements, const bool car
     if(supported_patch)
       check_block_inverse_fe(pcout, op, cartesian);
   }
+  check_eliminated_constraints<LaplaceOperator::LaplaceOperatorFE<dim, Number>>(
+    pcout, *mapping, dof_handler, constraints, cell_vectorization_category, false);
   pcout << std::endl;
 }
 

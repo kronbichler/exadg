@@ -22,6 +22,7 @@
 #pragma once
 
 #include <deal.II/base/floating_point_comparator.h>
+#include <deal.II/base/partitioner.h>
 #include <deal.II/dofs/dof_handler.h>
 #include <deal.II/fe/fe_raviart_thomas.h>
 #include <deal.II/fe/mapping.h>
@@ -42,6 +43,102 @@
 
 namespace Helper
 {
+/**
+ * Numbering of the DoFs without the constrained ones, for operators that
+ * eliminate the constrained DoFs from their vectors (RTOperator, see also
+ * fe_constraint_elimination_plan.md). The constrained DoFs must be the last
+ * ones of the locally owned range of each process. The unconstrained DoFs
+ * keep their order and get new global numbers, contiguous per process; the
+ * new numbers of the remote DoFs referenced by this process are fetched
+ * with one ghost exchange in the old numbering.
+ */
+class UnconstrainedNumbering
+{
+public:
+  // 'owned': the locally owned DoFs (old numbering), 'n_unconstrained': the
+  // number of unconstrained ones at their start, 'ghosts': the old global
+  // indices of the unconstrained remote DoFs referenced (in any order,
+  // with repetitions)
+  void
+  reinit(const dealii::IndexSet &                             owned,
+         const dealii::types::global_dof_index                n_unconstrained,
+         const std::vector<dealii::types::global_dof_index> & ghosts,
+         const MPI_Comm                                       comm)
+  {
+    const std::pair<dealii::types::global_dof_index, dealii::types::global_dof_index> positions =
+      dealii::Utilities::MPI::partial_and_total_sum(n_unconstrained, comm);
+    new_numbers.assign(owned.n_elements(), dealii::numbers::invalid_dof_index);
+    for(unsigned int i = 0; i < n_unconstrained; ++i)
+      new_numbers[i] = positions.first + i;
+
+    dealii::IndexSet ghost_set(owned.size());
+    ghost_set.add_indices(ghosts.begin(), ghosts.end());
+    ghost_set.compress();
+    old_partitioner = std::make_shared<dealii::Utilities::MPI::Partitioner>(owned, ghost_set, comm);
+    std::vector<dealii::types::global_dof_index> tmp_array(old_partitioner->n_import_indices());
+    std::vector<dealii::types::global_dof_index> ghost_numbers(old_partitioner->n_ghost_indices());
+    std::vector<MPI_Request>                     requests;
+    old_partitioner->export_to_ghosted_array_start(3,
+                                                   dealii::make_const_array_view(new_numbers),
+                                                   dealii::make_array_view(tmp_array),
+                                                   dealii::make_array_view(ghost_numbers),
+                                                   requests);
+    old_partitioner->export_to_ghosted_array_finish(dealii::make_array_view(ghost_numbers),
+                                                    requests);
+
+    dealii::IndexSet new_owned(positions.second);
+    new_owned.add_range(positions.first, positions.first + n_unconstrained);
+    std::vector<dealii::types::global_dof_index> new_ghosts;
+    new_ghosts.reserve(ghost_numbers.size());
+    for(const dealii::types::global_dof_index a : ghost_numbers)
+      if(a != dealii::numbers::invalid_dof_index)
+        new_ghosts.push_back(a);
+    dealii::IndexSet new_ghost_set(positions.second);
+    new_ghost_set.add_indices(new_ghosts.begin(), new_ghosts.end());
+    new_ghost_set.compress();
+    partitioner =
+      std::make_shared<dealii::Utilities::MPI::Partitioner>(new_owned, new_ghost_set, comm);
+
+    new_numbers.insert(new_numbers.end(), ghost_numbers.begin(), ghost_numbers.end());
+  }
+
+  // Partitioner of the unconstrained DoFs in the new numbering
+  const std::shared_ptr<const dealii::Utilities::MPI::Partitioner> &
+  get_partitioner() const
+  {
+    return partitioner;
+  }
+
+  // New global index of a DoF given by its old global index, which must be
+  // locally owned or among the ghosts given to reinit();
+  // numbers::invalid_dof_index for constrained DoFs
+  dealii::types::global_dof_index
+  new_global_index(const dealii::types::global_dof_index old_index) const
+  {
+    return new_numbers[old_partitioner->global_to_local(old_index)];
+  }
+
+  // New local index (in the vectors of get_partitioner()) of a DoF given by
+  // its old global index; numbers::invalid_unsigned_int for constrained
+  // DoFs
+  unsigned int
+  new_local_index(const dealii::types::global_dof_index old_index) const
+  {
+    const dealii::types::global_dof_index index = new_global_index(old_index);
+    return index == dealii::numbers::invalid_dof_index ? dealii::numbers::invalid_unsigned_int :
+                                                         partitioner->global_to_local(index);
+  }
+
+private:
+  std::shared_ptr<const dealii::Utilities::MPI::Partitioner> old_partitioner;
+  std::shared_ptr<const dealii::Utilities::MPI::Partitioner> partitioner;
+  // new global numbers of the locally owned and the ghost DoFs in the old
+  // local numbering
+  std::vector<dealii::types::global_dof_index> new_numbers;
+};
+
+
+
 inline void
 print_time(const double        time,
            const std::string & name,

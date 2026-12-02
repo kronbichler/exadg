@@ -733,4 +733,83 @@ check_embedded_block_inverse_fe(dealii::ConditionalOStream & pcout, const Operat
   }
 }
 
+// Checks of LaplaceOperatorFE with set_eliminate_constraints() against the
+// operator with the constrained DoFs in its vectors, on the same DoFHandler,
+// whose constrained DoFs must be at the end of the locally owned range
+// (renumber_constrained_dofs_to_end()): the unconstrained owned DoFs keep
+// their local positions, so the vectors are compared on the first entries.
+// Product, inverse diagonal, vmult_scratch() and the vectorized block
+// inverse (with the hanging-node settings given).
+template<typename Operator, typename OtherNumber>
+void
+check_eliminated_constraints(dealii::ConditionalOStream &                   pcout,
+                             const dealii::Mapping<dim> &                   mapping,
+                             const dealii::DoFHandler<dim> &                dof_handler,
+                             const dealii::AffineConstraints<OtherNumber> & constraints,
+                             const std::vector<unsigned int> &              categories,
+                             const bool                                     block_hanging)
+{
+  using VectorType          = typename Operator::VectorType;
+  using Number              = typename VectorType::value_type;
+  const unsigned int degree = dof_handler.get_fe().degree;
+  Operator           reference, op;
+  op.set_eliminate_constraints(true);
+  for(Operator * o : {&reference, &op})
+  {
+    o->set_block_hanging_settings(block_hanging, block_hanging);
+    o->reinit(mapping, dof_handler, constraints, categories, dealii::QGauss<1>(degree + 1));
+  }
+  const unsigned int n_constrained =
+    dealii::Utilities::MPI::sum(static_cast<unsigned int>(reference.get_constrained_dofs().size()),
+                                MPI_COMM_WORLD);
+  pcout << "  eliminated constraints: " << n_constrained << " constrained DoFs, vector size "
+        << op.m() << " vs. " << reference.m() << std::endl;
+
+  VectorType src_ref, dst_ref, src, dst;
+  reference.initialize_dof_vector(src_ref);
+  reference.initialize_dof_vector(dst_ref);
+  op.initialize_dof_vector(src);
+  op.initialize_dof_vector(dst);
+  fill_vector(src_ref, 6);
+  for(const unsigned int i : reference.get_constrained_dofs())
+    src_ref.local_element(i) = 0;
+  for(unsigned int i = 0; i < src.locally_owned_size(); ++i)
+    src.local_element(i) = src_ref.local_element(i);
+  const auto compare = [&](const std::string & name, const VectorType & a, const VectorType & b) {
+    double error = 0, norm = 0;
+    for(unsigned int i = 0; i < a.locally_owned_size(); ++i)
+    {
+      error = std::max<double>(error, std::abs(a.local_element(i) - b.local_element(i)));
+      norm  = std::max<double>(norm, std::abs(b.local_element(i)));
+    }
+    print_check(pcout,
+                "eliminated constraints: " + name,
+                dealii::Utilities::MPI::max(error, MPI_COMM_WORLD),
+                dealii::Utilities::MPI::max(norm, MPI_COMM_WORLD),
+                10. * tolerance<Number>());
+  };
+  reference.vmult(dst_ref, src_ref);
+  op.vmult(dst, src);
+  compare("vmult", dst, dst_ref);
+  check_vmult_scratch(pcout, op, src, dst, tolerance<Number>());
+
+  VectorType diagonal_ref, diagonal;
+  reference.compute_inverse_diagonal(diagonal_ref);
+  op.compute_inverse_diagonal(diagonal);
+  compare("inverse diagonal", diagonal, diagonal_ref);
+
+  if(degree > 1 && reference.setup_block_batches())
+  {
+    const bool supported = op.setup_block_batches();
+    pcout << "  " << std::left << std::setw(46) << "eliminated constraints: block batches"
+          << ": " << (supported ? "OK" : "FAILED") << std::endl;
+    if(supported)
+    {
+      reference.apply_block_inverse_vectorized(dst_ref, src_ref);
+      op.apply_block_inverse_vectorized(dst, src);
+      compare("vectorized block inverse", dst, dst_ref);
+    }
+  }
+}
+
 } // namespace ExtrudedTest

@@ -650,11 +650,12 @@ private:
     // offsets of the accumulation targets in the block step, in the ring
     // buffer for the bits set in 'in_ring', in the vector otherwise
     std::array<unsigned int, 8> acc;
-    unsigned char               in_ring  = 0;
-    unsigned char               row_type = 2; // 0: bottom row, 1: above, 2: other
-    unsigned char               y_shape  = 1;
-    bool                        ring     = false; // own block updated in the loop
-    unsigned int                n_values = 0;     // entries of the own block
+    unsigned char               in_ring   = 0;
+    unsigned char               row_type  = 2; // 0: bottom row, 1: above, 2: other
+    unsigned char               y_shape   = 1;
+    bool                        ring      = false; // own block updated in the loop
+    bool                        own_first = false; // first batch writing its own block
+    unsigned int                n_values  = 0;     // entries of the own block
   };
 
   // 1D eigendecomposition of the surrogate on the owned nodes for h = 1:
@@ -757,8 +758,11 @@ private:
   }
 
   // Add the cell values of a fast batch into the blocks given by the
-  // pointers per neighbor (own block at index 0), row type rt
-  template<int k, int rt>
+  // pointers per neighbor (own block at index 0), row type rt; with
+  // own_store, the values of the own block are stored instead of added,
+  // which is valid if this batch is the first one writing into it (every
+  // entry of the own block gets a value from the batch)
+  template<int k, int rt, bool own_store = false>
   void
   write_fast(const VA * values, Number * const * ptr) const
   {
@@ -817,10 +821,15 @@ private:
                 if(!first)
                 {
                   Number * p = dst_row + (a0 - 1) * n_lanes;
-                  VA       tmp;
-                  tmp.load(p);
-                  tmp += sum;
-                  tmp.store(p);
+                  if constexpr(own_store && nb == 0)
+                    sum.store(p);
+                  else
+                  {
+                    VA tmp;
+                    tmp.load(p);
+                    tmp += sum;
+                    tmp.store(p);
+                  }
                 }
               }
             });
@@ -839,10 +848,12 @@ private:
     // a ghost range filled by the vector's own update_ghost_values()
     if(dst.has_ghost_elements())
       dst.zero_out_ghost_values();
-    // the ghost range of dst is zero, the blocks are zeroed at their first
-    // write
+    // the ghost range of dst is zero; a block is stored by its own batch if
+    // that is the first one writing into it, otherwise zeroed before its
+    // first write
     constexpr int n_nodes = Utilities::pow(k + 1, dim);
     VA            values[n_nodes];
+    Number *      targets[8];
     for(unsigned int p = 0; p < batches.size(); ++p)
     {
       for(unsigned int i = vmult_zero_index[p]; i < vmult_zero_index[p + 1]; ++i)
@@ -850,9 +861,18 @@ private:
         const Batch & t = batches[vmult_zero_list[i]];
         std::memset(dst.begin() + t.vec[0], 0, t.n_values * sizeof(Number));
       }
-      read_cell<k>(p, src.begin(), values);
-      cell_operation<k>(p, values);
-      add_cell<k>(p, values, dst.begin());
+      const Batch & b = batches[p];
+      for(unsigned int nb = 0; nb < 8; ++nb)
+        targets[nb] = dst.begin() + b.vec[nb];
+      with_row_type(b.row_type, [&](auto RT) {
+        constexpr int rt = decltype(RT)::value;
+        read_fast<k, rt>(src.begin(), b, values);
+        cell_operation<k>(p, values);
+        if(b.own_first)
+          write_fast<k, rt, true>(values, targets);
+        else
+          write_fast<k, rt>(values, targets);
+      });
     }
     compress_add(dst);
     if(!src_had_ghosts)
@@ -892,7 +912,10 @@ private:
         constexpr int rt = decltype(RT)::value;
         read_fast<k, rt>(src.begin(), b, values);
         cell_operation<k>(p, values);
-        write_fast<k, rt>(values, targets);
+        if(b.own_first)
+          write_fast<k, rt, true>(values, targets);
+        else
+          write_fast<k, rt>(values, targets);
       });
       for(unsigned int i = complete_index[p]; i < complete_index[p + 1]; ++i)
       {
@@ -901,11 +924,13 @@ private:
       }
     }
     compress_add(accumulation);
+    // the blocks stored by their own batch need no zeroing for the next step
     for(const unsigned int t : deferred_blocks)
     {
       Number * a = acc + batches[t].vec[0];
       update_block<k>(t, a, after_loop, rhs, target, factor);
-      std::memset(a, 0, batches[t].n_values * sizeof(Number));
+      if(!batches[t].own_first)
+        std::memset(a, 0, batches[t].n_values * sizeof(Number));
     }
     if(!src_had_ghosts)
       zero_out_ghost_values(src);
@@ -1516,13 +1541,21 @@ PatchLayoutFE<dim, Number>::do_setup(const MatrixFree<dim, Number> &            
     ring.resize_fast(std::size_t(ring_size) * max_block);
 
     std::vector<std::vector<unsigned int>> zero_at(n), complete_at(n), vmult_zero_at(n);
+    // a block is stored by its own batch if that comes first among the
+    // batches writing into it (not the case for the blocks that the
+    // periodic wrap in x or z gives an earlier writer), otherwise zeroed
+    // at the first writer
+    for(unsigned int t = 0; t < n; ++t)
+      batches[t].own_first = first[t] == int(t);
     for(const unsigned int t : ring_blocks)
     {
-      zero_at[first[t]].push_back(t);
+      if(!batches[t].own_first)
+        zero_at[first[t]].push_back(t);
       complete_at[last[t]].push_back(t);
     }
     for(unsigned int t = 0; t < n; ++t)
-      vmult_zero_at[std::min<int>(first[t], t)].push_back(t);
+      if(!batches[t].own_first)
+        vmult_zero_at[first[t]].push_back(t);
     const auto flatten = [&](const std::vector<std::vector<unsigned int>> & lists,
                              std::vector<unsigned int> &                    index,
                              std::vector<unsigned int> &                    list) {

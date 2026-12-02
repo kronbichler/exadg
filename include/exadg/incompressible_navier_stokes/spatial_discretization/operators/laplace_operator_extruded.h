@@ -448,6 +448,42 @@ compute_fe_loop_order(const MatrixFree<dim, Number> &        matrix_free,
 
 
 
+// Renumber the locally owned DoFs such that the constrained ones (with
+// respect to 'constraints') come last in the owned range of each process,
+// keeping the order within the unconstrained and within the constrained
+// DoFs. Does nothing (and returns false) if this already holds on all
+// processes. The constraints need to be recomputed after a renumbering.
+// Collective.
+template<int dim, typename OtherNumber>
+bool
+renumber_constrained_dofs_to_end(DoFHandler<dim> &                      dof_handler,
+                                 const AffineConstraints<OtherNumber> & constraints)
+{
+  const IndexSet &   owned           = dof_handler.locally_owned_dofs();
+  const unsigned int n_owned         = owned.n_elements();
+  unsigned int       n_unconstrained = 0;
+  bool               sorted          = true;
+  for(unsigned int i = 0; i < n_owned; ++i)
+    if(!constraints.is_constrained(owned.nth_index_in_set(i)))
+    {
+      sorted = sorted && n_unconstrained == i;
+      ++n_unconstrained;
+    }
+  if(Utilities::MPI::min(sorted ? 1 : 0, dof_handler.get_mpi_communicator()) == 1)
+    return false;
+
+  std::vector<types::global_dof_index> new_global(n_owned);
+  unsigned int                         next_unconstrained = 0, next_constrained = n_unconstrained;
+  for(unsigned int i = 0; i < n_owned; ++i)
+    new_global[i] = owned.nth_index_in_set(constraints.is_constrained(owned.nth_index_in_set(i)) ?
+                                             next_constrained++ :
+                                             next_unconstrained++);
+  dof_handler.renumber_dofs(new_global);
+  return true;
+}
+
+
+
 // Renumber the locally owned DoFs of a continuous FE_Q space for the loop of
 // LaplaceOperatorFE::vmult_scratch() (as RTOperator's numbering in
 // Helper::renumber_dofs_in_cell_loop_order()): the entities (vertices,
@@ -863,6 +899,35 @@ public:
 
     mapping_info.reinit(mapping, quadrature, dof_handler.get_triangulation(), cell_level_index);
 
+    // vectors without the constrained DoFs (see set_eliminate_constraints()):
+    // a new numbering of the unconstrained DoFs, to which the compressed
+    // indices are translated; they never contain constrained DoFs, as
+    // periodicity is resolved and hanging DoFs are replaced
+    vector_partitioner = matrix_free.get_dof_info().vector_partitioner;
+    if(eliminate_constraints)
+    {
+      const IndexSet &   owned           = dof_handler.locally_owned_dofs();
+      const auto &       constrained     = matrix_free.get_constrained_dofs(0);
+      const unsigned int n_unconstrained = owned.n_elements() - constrained.size();
+      for(unsigned int i = 0; i < constrained.size(); ++i)
+        AssertThrow(constrained[i] == n_unconstrained + i,
+                    ExcMessage("The constrained DoFs must be at the end of the locally owned "
+                               "range, see renumber_constrained_dofs_to_end()"));
+      std::vector<types::global_dof_index> ghosts;
+      for(const types::global_dof_index i : part.ghost_indices())
+        if(!constraints.is_constrained(i))
+          ghosts.push_back(i);
+      numbering.reinit(owned, n_unconstrained, ghosts, dof_handler.get_mpi_communicator());
+      for(unsigned int & index : compressed_dof_indices)
+        if(index != numbers::invalid_unsigned_int)
+        {
+          index = numbering.new_local_index(part.local_to_global(index));
+          AssertThrow(index != numbers::invalid_unsigned_int,
+                      ExcInternalError("Constrained DoF in the compressed indices"));
+        }
+      vector_partitioner = numbering.get_partitioner();
+    }
+
     factor_laplace = 1.0;
     factor_mass    = 0.0;
 
@@ -882,9 +947,9 @@ public:
     if(patch)
       vec.reinit(patch->get_partitioner());
     else if(comm_sm)
-      vec.reinit(matrix_free.get_dof_info().vector_partitioner, *comm_sm);
+      vec.reinit(vector_partitioner, *comm_sm);
     else
-      matrix_free.initialize_dof_vector(vec);
+      vec.reinit(vector_partitioner);
   }
 
   void
@@ -898,8 +963,8 @@ public:
       timings[t_vmult_total] += timer.wall_time();
       return;
     }
-    matrix_free.cell_loop(&LaplaceOperatorFE::local_apply, this, dst, src, true);
-    for(unsigned int i : matrix_free.get_constrained_dofs(0))
+    loop_over_cells(dst, src);
+    for(unsigned int i : get_constrained_dofs())
       dst.local_element(i) = src.local_element(i);
     timings[t_vmult_count] += 1;
     timings[t_vmult_total] += timer.wall_time();
@@ -924,7 +989,7 @@ public:
       return;
     }
     const MPI_Comm comm = dof_handler->get_mpi_communicator();
-    const auto &   part = *matrix_free.get_dof_info().vector_partitioner;
+    const auto &   part = *vector_partitioner;
 
     // ranks of the own shared-memory domain
     std::vector<int> node_ranks;
@@ -1096,8 +1161,40 @@ public:
         operation_after_loop(0u, static_cast<unsigned int>(dst.locally_owned_size()));
       return;
     }
-    matrix_free.cell_loop(
-      &LaplaceOperatorFE::local_apply, this, dst, src, operation_before_loop, operation_after_loop);
+    if(operation_before_loop)
+      operation_before_loop(0u, static_cast<unsigned int>(src.locally_owned_size()));
+    loop_over_cells(dst, src);
+    if(operation_after_loop)
+      operation_after_loop(0u, static_cast<unsigned int>(dst.locally_owned_size()));
+  }
+
+  // dst = A src by a loop over the cell batches in their order, as
+  // MatrixFree::cell_loop() without overlap, with the operator's partitioner
+  void
+  loop_over_cells(VectorType & dst, const VectorType & src) const
+  {
+    const bool src_has_ghosts = src.has_ghost_elements();
+    if(!src_has_ghosts)
+      src.update_ghost_values();
+    dst.zero_out_ghost_values();
+    dst = 0;
+    local_apply(matrix_free, dst, src, {0u, matrix_free.n_cell_batches()});
+    dst.compress(VectorOperation::add);
+    if(!src_has_ghosts)
+      src.zero_out_ghost_values();
+  }
+
+  // the diagonal of the operator, summed over the cells, with the
+  // operator's partitioner
+  void
+  compute_diagonal(VectorType & diagonal) const
+  {
+    diagonal.reinit(vector_partitioner);
+    unsigned int dummy = 0;
+    local_compute_diagonal(matrix_free, diagonal, dummy, {0u, matrix_free.n_cell_batches()});
+    diagonal.compress(VectorOperation::add);
+    for(unsigned int i : get_constrained_dofs())
+      diagonal.local_element(i) = 1;
   }
 
   // Variant of the matrix-vector product that accumulates the result into
@@ -1353,8 +1450,7 @@ public:
     if(split < 0)
       return;
     const unsigned int n_stored = Utilities::pow(dof_handler->get_fe().degree == 1 ? 2 : 3, dim);
-    const unsigned int n_owned =
-      matrix_free.get_dof_info().vector_partitioner->locally_owned_size();
+    const unsigned int n_owned  = vector_partitioner->locally_owned_size();
     std::vector<unsigned int> interior, boundary;
     for(unsigned int cell = 0; cell < n_batches; ++cell)
     {
@@ -1428,7 +1524,7 @@ public:
     AssertThrowMPI(ierr);
     comm_exchange_sm = make_comm(dup);
 
-    const auto & part = *matrix_free.get_dof_info().vector_partitioner;
+    const auto & part = *vector_partitioner;
     const auto   part_exchange =
       std::make_shared<Utilities::MPI::Partitioner>(part.locally_owned_range(),
                                                     part.ghost_indices(),
@@ -1487,16 +1583,55 @@ public:
   {
     if(patch)
       return patch->get_partitioner()->size();
-    return matrix_free.get_dof_handler().n_dofs();
+    return vector_partitioner->size();
+  }
+
+  // Partitioner of the vectors without the patch layout: the one of the
+  // MatrixFree object, or the one of the unconstrained DoFs with
+  // set_eliminate_constraints()
+  const std::shared_ptr<const Utilities::MPI::Partitioner> &
+  get_vector_partitioner() const
+  {
+    return vector_partitioner;
+  }
+
+  // Eliminate the constrained DoFs from the vectors of the operator; to be
+  // set before reinit(). The DoFs get a new numbering, see
+  // Helper::UnconstrainedNumbering, which needs the constrained DoFs at the
+  // end of the locally owned range (renumber_constrained_dofs_to_end()). The
+  // DoFHandler numbering is then no longer the one of the vectors, see
+  // global_to_local().
+  void
+  set_eliminate_constraints(const bool eliminate)
+  {
+    eliminate_constraints = eliminate;
+  }
+
+  bool
+  eliminates_constraints() const
+  {
+    return eliminate_constraints;
+  }
+
+  // Local index in the vectors of the operator of a DoF given by its global
+  // index in the DoFHandler numbering (locally owned or ghost of the
+  // MatrixFree object); invalid for constrained DoFs with
+  // set_eliminate_constraints()
+  unsigned int
+  global_to_local(const types::global_dof_index index) const
+  {
+    return eliminate_constraints ?
+             numbering.new_local_index(index) :
+             matrix_free.get_dof_info().vector_partitioner->global_to_local(index);
   }
 
   // Constrained entries of the vectors: those of the MatrixFree object, none
-  // with the patch layout
+  // with the patch layout or set_eliminate_constraints()
   const std::vector<unsigned int> &
   get_constrained_dofs() const
   {
     static const std::vector<unsigned int> none;
-    return patch ? none : matrix_free.get_constrained_dofs(0);
+    return (patch || eliminate_constraints) ? none : matrix_free.get_constrained_dofs(0);
   }
 
   // Cell batches of the users of the level (the transfers, the DG operator
@@ -1634,11 +1769,7 @@ public:
       // the diagonal of the MatrixFree layout, read at the nodes of the
       // boxes
       VectorType diagonal;
-      matrix_free.initialize_dof_vector(diagonal);
-      unsigned int dummy = 0;
-      matrix_free.cell_loop(&LaplaceOperatorFE::local_compute_diagonal, this, diagonal, dummy);
-      for(unsigned int i : matrix_free.get_constrained_dofs(0))
-        diagonal.local_element(i) = 1;
+      compute_diagonal(diagonal);
       diagonal.update_ghost_values();
       initialize_dof_vector(vector);
       copy_patch_from_matrix_free(vector, diagonal);
@@ -1649,11 +1780,7 @@ public:
       }
       return;
     }
-    matrix_free.initialize_dof_vector(vector);
-    unsigned int dummy = 0;
-    matrix_free.cell_loop(&LaplaceOperatorFE::local_compute_diagonal, this, vector, dummy);
-    for(unsigned int i : matrix_free.get_constrained_dofs(0))
-      vector.local_element(i) = 1;
+    compute_diagonal(vector);
     for(Number & a : vector)
     {
       AssertThrow(a > 0,
@@ -1721,7 +1848,7 @@ public:
 
     const std::vector<unsigned int> hierarchic_to_lexicographic =
       FETools::hierarchic_to_lexicographic_numbering<dim>(degree);
-    const Utilities::MPI::Partitioner &  part = *matrix_free.get_dof_info().vector_partitioner;
+    const Utilities::MPI::Partitioner &  mf_part = *matrix_free.get_dof_info().vector_partitioner;
     std::vector<types::global_dof_index> dof_indices(dof_handler->get_fe().dofs_per_cell),
       lexicographic_indices(dof_indices.size());
     std::vector<double> mass, laplace, eigenvalues, eigenvectors;
@@ -1764,9 +1891,9 @@ public:
                 }
                 index = entries->front().first;
               }
-              AssertThrow(part.in_local_range(index) || part.is_ghost_entry(index),
+              AssertThrow(mf_part.in_local_range(index) || mf_part.is_ghost_entry(index),
                           ExcMessage("Block unknown neither owned nor ghost"));
-              block_indices.push_back(part.global_to_local(index));
+              block_indices.push_back(global_to_local(index));
             }
 
         // extents of the Cartesian surrogate as in LaplaceOperatorDG
@@ -1907,12 +2034,11 @@ public:
   void
   print_block_box_statistics(const std::string & label) const
   {
-    const MPI_Comm     comm     = dof_handler->get_mpi_communicator();
-    const unsigned int degree   = dof_handler->get_fe().degree;
-    const unsigned int nn       = degree + 1;
-    const unsigned int n_stored = Utilities::pow(degree == 1 ? 2 : 3, dim);
-    const unsigned int n_owned =
-      matrix_free.get_dof_info().vector_partitioner->locally_owned_size();
+    const MPI_Comm     comm      = dof_handler->get_mpi_communicator();
+    const unsigned int degree    = dof_handler->get_fe().degree;
+    const unsigned int nn        = degree + 1;
+    const unsigned int n_stored  = Utilities::pow(degree == 1 ? 2 : 3, dim);
+    const unsigned int n_owned   = vector_partitioner->locally_owned_size();
     const unsigned int n_batches = matrix_free.n_cell_batches();
     AssertThrow(degree > 1, ExcNotImplemented());
 
@@ -2080,7 +2206,7 @@ public:
 
     const std::vector<unsigned int> hierarchic_to_lexicographic =
       FETools::hierarchic_to_lexicographic_numbering<dim>(degree);
-    const Utilities::MPI::Partitioner &  part = *matrix_free.get_dof_info().vector_partitioner;
+    const Utilities::MPI::Partitioner &  mf_part = *matrix_free.get_dof_info().vector_partitioner;
     std::vector<types::global_dof_index> dof_indices(dof_handler->get_fe().dofs_per_cell);
     std::vector<std::vector<types::global_dof_index>> child_indices(
       GeometryInfo<dim>::max_children_per_cell,
@@ -2166,9 +2292,9 @@ public:
               }
               index = entries->front().first;
             }
-            AssertThrow(part.in_local_range(index) || part.is_ghost_entry(index),
+            AssertThrow(mf_part.in_local_range(index) || mf_part.is_ghost_entry(index),
                         ExcMessage("Block unknown neither owned nor ghost"));
-            block_indices.push_back(part.global_to_local(index));
+            block_indices.push_back(global_to_local(index));
           }
       if(!supported)
         break;
@@ -2293,15 +2419,14 @@ public:
                            comm) == 1)
       return false;
 
-    const unsigned int nn            = degree + 1;
-    const unsigned int n_stored      = Utilities::pow(3, dim);
-    const unsigned int n_q_points_1d = matrix_free.get_shape_info().data[0].n_q_points_1d;
-    const unsigned int n_q_points_2d = n_q_points_1d * n_q_points_1d;
-    const auto &       shape_data    = matrix_free.get_shape_info().data[0];
-    const unsigned int n_batches     = matrix_free.n_cell_batches();
-    const unsigned int n_owned =
-      matrix_free.get_dof_info().vector_partitioner->locally_owned_size();
-    constexpr unsigned int chunk = ExaDG::ScratchMatrixVectorProduct<Number>::chunk_size;
+    const unsigned int     nn            = degree + 1;
+    const unsigned int     n_stored      = Utilities::pow(3, dim);
+    const unsigned int     n_q_points_1d = matrix_free.get_shape_info().data[0].n_q_points_1d;
+    const unsigned int     n_q_points_2d = n_q_points_1d * n_q_points_1d;
+    const auto &           shape_data    = matrix_free.get_shape_info().data[0];
+    const unsigned int     n_batches     = matrix_free.n_cell_batches();
+    const unsigned int     n_owned       = vector_partitioner->locally_owned_size();
+    constexpr unsigned int chunk         = ExaDG::ScratchMatrixVectorProduct<Number>::chunk_size;
 
     std::vector<double> mass_ref(nn * nn), stiffness_ref(nn * nn);
     for(unsigned int i = 0; i < nn; ++i)
@@ -2508,7 +2633,7 @@ public:
     // leftovers: owned, unconstrained unknowns not in any local block
     {
       std::vector<unsigned char> constrained(n_owned, 0);
-      for(const unsigned int i : matrix_free.get_constrained_dofs(0))
+      for(const unsigned int i : get_constrained_dofs())
         if(i < n_owned)
           constrained[i] = 1;
       VectorType inverse_diagonal;
@@ -2683,7 +2808,7 @@ public:
           for(const unsigned int u : block->unknowns)
             block_residual_chunks[u / chunk] = 1;
 
-    matrix_free.initialize_dof_vector(block_input);
+    block_input.reinit(vector_partitioner);
     return true;
   }
 
@@ -3285,7 +3410,7 @@ private:
 
     const unsigned int n_cell_batches = matrix_free.n_cell_batches();
     scratch.reinit(
-      matrix_free.get_dof_info().vector_partitioner,
+      vector_partitioner,
       n_cell_batches,
       [&](const unsigned int position, const auto & add) {
         const unsigned int cell = loop_order[position];
@@ -3325,8 +3450,7 @@ private:
   {
     cell_loop_pre_list_index.clear();
     cell_loop_pre_list.clear();
-    const std::shared_ptr<const Utilities::MPI::Partitioner> & partitioner =
-      matrix_free.get_dof_info().vector_partitioner;
+    const std::shared_ptr<const Utilities::MPI::Partitioner> & partitioner = vector_partitioner;
     const unsigned int n_owned = partitioner->locally_owned_size();
     if(n_owned < min_size_for_pre_list)
       return;
@@ -4673,6 +4797,13 @@ private:
 
   // x-z patch layout of the finest level, see setup_patch_layout()
   std::shared_ptr<PatchLayoutFE<dim, Number>> patch;
+
+  // vectors without the constrained DoFs, see set_eliminate_constraints(),
+  // the numbering of the unconstrained DoFs, and the partitioner of the
+  // vectors (with or without elimination)
+  bool                                               eliminate_constraints = false;
+  Helper::UnconstrainedNumbering                     numbering;
+  std::shared_ptr<const Utilities::MPI::Partitioner> vector_partitioner;
 };
 
 

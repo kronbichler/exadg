@@ -145,6 +145,11 @@ struct SolverSettingsExtruded
   // fe_patch_integration_plan.md
   bool fe_patch_layout = false;
 
+  // vectors of the FE levels without the constrained DoFs (periodicity and
+  // hanging nodes), on the levels not next to a transfer of deal.II, see
+  // fe_constraint_elimination_plan.md
+  bool fe_eliminate_constraints = true;
+
   // --- communication of the FE levels ---
 
   // fraction of the interior cell batches run before the cell batches
@@ -298,6 +303,9 @@ struct SolverSettingsExtruded
       prm.add_parameter("FEBlockHangingCorrection",
                         fe_block_hanging_correction,
                         "FE block Jacobi on hanging levels: finer neighbors in the surrogate");
+      prm.add_parameter("FEEliminateConstraints",
+                        fe_eliminate_constraints,
+                        "Vectors of the FE levels without the constrained DoFs");
       prm.add_parameter("FEPatchLayout",
                         fe_patch_layout,
                         "x-z patch layout of the finest FE level, if the mesh supports it");
@@ -388,6 +396,7 @@ struct SolverSettingsExtruded
     line("FE block hanging levels / correction:",
          str(fe_block_hanging_levels) + " / " + str(fe_block_hanging_correction));
     line("FE patch layout:", str(fe_patch_layout));
+    line("FE eliminate constraints:", str(fe_eliminate_constraints));
     line("FE overlap split:", str(fe_overlap_split));
     line("FE MPI progress interval:", str(fe_mpi_progress_interval));
     line("FE loop order numbering:", str(fe_loop_order_numbering));

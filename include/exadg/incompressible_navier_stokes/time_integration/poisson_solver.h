@@ -207,9 +207,8 @@ public:
       operator_fine.get_matrix_free().get_dof_handler().get_fe().degree;
     const unsigned int degree_coarse =
       operator_coarse.get_matrix_free().get_dof_handler().get_fe().degree;
-    const unsigned int n_owned_dofs =
-      operator_fine.get_matrix_free().get_dof_handler().locally_owned_dofs().n_elements();
-    std::vector<char> touched_dof(n_owned_dofs, 0);
+    const unsigned int n_owned_dofs = operator_fine.get_vector_partitioner()->locally_owned_size();
+    std::vector<char>  touched_dof(n_owned_dofs, 0);
     for(unsigned int & dof : fine_dof_indices)
       if(dof >= n_owned_dofs)
         dof = numbers::invalid_unsigned_int;
@@ -542,9 +541,8 @@ public:
     fine_dof_indices = operator_fine.get_compressed_dof_indices_without_hanging_nodes();
     const unsigned int degree_fine =
       operator_fine.get_matrix_free().get_dof_handler().get_fe().degree;
-    const unsigned int n_owned_dofs =
-      operator_fine.get_matrix_free().get_dof_handler().locally_owned_dofs().n_elements();
-    std::vector<char> touched_dof(n_owned_dofs, 0);
+    const unsigned int n_owned_dofs = operator_fine.get_vector_partitioner()->locally_owned_size();
+    std::vector<char>  touched_dof(n_owned_dofs, 0);
     for(unsigned int & dof : fine_dof_indices)
       if(dof >= n_owned_dofs)
         dof = numbers::invalid_unsigned_int;
@@ -1132,9 +1130,7 @@ private:
     const unsigned int degree_coarse =
       operator_coarse.get_matrix_free().get_dof_handler().get_fe().degree;
     const auto kb_ghosts_vector = Utilities::MPI::min_max_avg(
-      operator_coarse.get_matrix_free().get_dof_info().vector_partitioner->n_ghost_indices() *
-        sizeof(Number) / 1024.,
-      comm);
+      operator_coarse.get_vector_partitioner()->n_ghost_indices() * sizeof(Number) / 1024., comm);
 
     // Load of the coarse level if each coarse cell was owned by the owner of
     // its fine children (aligned partition): every fine cell contributes the
@@ -1822,6 +1818,14 @@ public:
                                                     settings.fe_block_hanging_correction);
       mg_matrices[level].set_shared_memory(settings.fe_shared_memory,
                                            settings.transfer_ranks_per_node);
+      // without the constrained DoFs on the levels without the transfer of
+      // deal.II below or above (p-levels on the fine mesh)
+      const auto dealii_transfer = [&](const unsigned int fine_level) {
+        return fine_level > 0 && fine_level < coarse_triangulations.size();
+      };
+      mg_matrices[level].set_eliminate_constraints(
+        settings.fe_eliminate_constraints && level > 0 && !dealii_transfer(level) &&
+        (level == max_level || !dealii_transfer(level + 1)));
     }
     mg_smoother.resize(min_level, max_level);
     mg_transfers.resize(min_level, max_level);
@@ -1959,6 +1963,15 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
                                                     settings.fe_block_hanging_correction);
       mg_matrices[level].set_shared_memory(settings.fe_shared_memory,
                                            settings.transfer_ranks_per_node);
+      // without the constrained DoFs on the levels without the transfer of
+      // deal.II below or above, see transfer kinds in the level loop below
+      const auto dealii_transfer = [&](const unsigned int fine_level) {
+        return fine_level > 0 &&
+               fine_level <= max_level - coarser_triangulations.size() - fe_hierarchy.max_level();
+      };
+      mg_matrices[level].set_eliminate_constraints(
+        settings.fe_eliminate_constraints && level > 0 && !dealii_transfer(level) &&
+        (level == max_level || !dealii_transfer(level + 1)));
     }
     mg_smoother.resize(min_level, max_level);
     mg_transfers.resize(min_level, max_level);
@@ -2245,6 +2258,12 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
                                                       settings.fe_overlap_split);
       make_constraints();
     }
+
+    // the constrained DoFs at the end of the locally owned range, see
+    // fe_constraint_elimination_plan.md (already the case after the loop
+    // order numbering)
+    if(LaplaceOperator::renumber_constrained_dofs_to_end(dof_h, level_constraints))
+      make_constraints();
   }
 
   void
@@ -2308,6 +2327,17 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
     // initialize levels
     for(unsigned int level = min_level; level <= max_level; level++)
     {
+      // the constrained DoFs are at the end of the locally owned range, see
+      // reinit_level_constraints()
+      {
+        const auto & constrained = mg_matrices[level].get_matrix_free().get_constrained_dofs();
+        const unsigned int n_owned =
+          mg_matrices[level].get_matrix_free().get_dof_handler().locally_owned_dofs().n_elements();
+        for(unsigned int i = 0; i < constrained.size(); ++i)
+          AssertThrow(constrained[i] == n_owned - constrained.size() + i,
+                      ExcMessage("Constrained DoFs not at the end of the locally owned range"));
+      }
+
       // ... initialize smoother
       typename SmootherType::AdditionalData smoother_data;
       smoother_data.preconditioner = std::make_shared<SmootherPreconditionerType>();
@@ -2566,16 +2596,6 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
 
       mg_smoother_dg.initialize(dg_matrix, smoother_data_dg);
     }
-    auto transfer = std::make_unique<dealii::MGTwoLevelTransfer<dim, VectorType>>();
-    transfer->reinit(dof_handler,
-                     dof_handler_hierarchy[max_level],
-                     empty_constraints,
-                     level_constraints[max_level]);
-    transfer->enable_inplace_operations_if_possible(
-      mg_matrices[max_level].get_matrix_free().get_dof_info().vector_partitioner,
-      dg_matrix.get_matrix_free().get_dof_info().vector_partitioner);
-
-    mg_transfers[max_level] = std::move(transfer);
 
     timings.clear();
     timings.resize(max_level + 2);

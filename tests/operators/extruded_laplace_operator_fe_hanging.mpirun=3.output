@@ -20,6 +20,12 @@ FE degree 1, double, 264 cells, 456 DoFs
   Chebyshev degree 4 step                       : OK
   Chebyshev degree 4 vmult_with_residual        : OK
   Chebyshev degree 4 last residual norm         : OK
+  eliminated constraints: 168 constrained DoFs, vector size 288 vs. 456
+  eliminated constraints: vmult                 : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  eliminated constraints: inverse diagonal      : OK
 
 FE degree 1, float, 264 cells, 456 DoFs
   has hanging nodes                             : 1
@@ -43,6 +49,12 @@ FE degree 1, float, 264 cells, 456 DoFs
   Chebyshev degree 4 step                       : OK
   Chebyshev degree 4 vmult_with_residual        : OK
   Chebyshev degree 4 last residual norm         : OK
+  eliminated constraints: 168 constrained DoFs, vector size 288 vs. 456
+  eliminated constraints: vmult                 : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  eliminated constraints: inverse diagonal      : OK
 
 FE degree 2, double, 264 cells, 2909 DoFs
   has hanging nodes                             : 1
@@ -103,6 +115,14 @@ FE degree 2, double, 264 cells, 2909 DoFs
   Chebyshev embedded block 4th kind degree 4 vmult: OK
   Chebyshev embedded block 4th kind degree 4 step: OK
   Chebyshev embedded block 4th kind degree 4 last residual norm: OK
+  eliminated constraints: 701 constrained DoFs, vector size 2208 vs. 2909
+  eliminated constraints: vmult                 : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  eliminated constraints: inverse diagonal      : OK
+  eliminated constraints: block batches         : OK
+  eliminated constraints: vectorized block inverse: OK
 
 FE degree 2, float, 264 cells, 2909 DoFs
   has hanging nodes                             : 1
@@ -163,6 +183,14 @@ FE degree 2, float, 264 cells, 2909 DoFs
   Chebyshev embedded block 4th kind degree 4 vmult: OK
   Chebyshev embedded block 4th kind degree 4 step: OK
   Chebyshev embedded block 4th kind degree 4 last residual norm: OK
+  eliminated constraints: 701 constrained DoFs, vector size 2208 vs. 2909
+  eliminated constraints: vmult                 : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  eliminated constraints: inverse diagonal      : OK
+  eliminated constraints: block batches         : OK
+  eliminated constraints: vectorized block inverse: OK
 
 FE degree 3, double, 264 cells, 8910 DoFs
   has hanging nodes                             : 1
@@ -223,6 +251,14 @@ FE degree 3, double, 264 cells, 8910 DoFs
   Chebyshev embedded block 4th kind degree 4 vmult: OK
   Chebyshev embedded block 4th kind degree 4 step: OK
   Chebyshev embedded block 4th kind degree 4 last residual norm: OK
+  eliminated constraints: 1566 constrained DoFs, vector size 7344 vs. 8910
+  eliminated constraints: vmult                 : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  eliminated constraints: inverse diagonal      : OK
+  eliminated constraints: block batches         : OK
+  eliminated constraints: vectorized block inverse: OK
 
 FE degree 3, float, 264 cells, 8910 DoFs
   has hanging nodes                             : 1
@@ -283,6 +319,14 @@ FE degree 3, float, 264 cells, 8910 DoFs
   Chebyshev embedded block 4th kind degree 4 vmult: OK
   Chebyshev embedded block 4th kind degree 4 step: OK
   Chebyshev embedded block 4th kind degree 4 last residual norm: OK
+  eliminated constraints: 1566 constrained DoFs, vector size 7344 vs. 8910
+  eliminated constraints: vmult                 : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  eliminated constraints: inverse diagonal      : OK
+  eliminated constraints: block batches         : OK
+  eliminated constraints: vectorized block inverse: OK
 
 FE degree 4, double, 264 cells, 20043 DoFs
   has hanging nodes                             : 1
@@ -343,6 +387,14 @@ FE degree 4, double, 264 cells, 20043 DoFs
   Chebyshev embedded block 4th kind degree 4 vmult: OK
   Chebyshev embedded block 4th kind degree 4 step: OK
   Chebyshev embedded block 4th kind degree 4 last residual norm: OK
+  eliminated constraints: 2763 constrained DoFs, vector size 17280 vs. 20043
+  eliminated constraints: vmult                 : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  eliminated constraints: inverse diagonal      : OK
+  eliminated constraints: block batches         : OK
+  eliminated constraints: vectorized block inverse: OK
 
 FE degree 4, float, 264 cells, 20043 DoFs
   has hanging nodes                             : 1
@@ -403,4 +455,12 @@ FE degree 4, float, 264 cells, 20043 DoFs
   Chebyshev embedded block 4th kind degree 4 vmult: OK
   Chebyshev embedded block 4th kind degree 4 step: OK
   Chebyshev embedded block 4th kind degree 4 last residual norm: OK
+  eliminated constraints: 2763 constrained DoFs, vector size 17280 vs. 20043
+  eliminated constraints: vmult                 : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  eliminated constraints: inverse diagonal      : OK
+  eliminated constraints: block batches         : OK
+  eliminated constraints: vectorized block inverse: OK
 

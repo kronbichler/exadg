@@ -986,26 +986,36 @@ private:
                              const bool   compute_norm,
                              const Number factor1,
                              const Number factor2) {
-      const Number *         solution_ptr   = solution.begin();
-      Number *               new_solution   = solution_old.begin();
-      Number *               residual       = global_residual.begin();
-      const unsigned char *  residual_flags = matrix->get_block_residual_chunks().data();
-      constexpr unsigned int chunk_size     = ScratchMatrixVectorProduct<Number>::chunk_size;
-      double                 residual_sqr   = 0;
-      const Number           factor1_plus_1 = 1. + factor1;
-      const auto             after_loop =
+      const Number *        solution_ptr   = solution.begin();
+      Number *              new_solution   = solution_old.begin();
+      Number *              residual       = global_residual.begin();
+      const unsigned char * residual_flags = matrix->get_block_residual_chunks().data();
+      double                residual_sqr   = 0;
+      const auto            after_loop =
         [&](const unsigned int begin, const unsigned int end, const Number * matvec) {
-          for(unsigned int i = begin; i < end; ++i)
+          const auto run = [&](auto first, auto norm) {
+            residual_sqr +=
+              embedded_block_update<decltype(first)::value, decltype(norm)::value>(begin,
+                                                                                   end,
+                                                                                   factor1,
+                                                                                   matvec,
+                                                                                   rhs_ptr,
+                                                                                   solution_ptr,
+                                                                                   new_solution,
+                                                                                   residual,
+                                                                                   residual_flags);
+          };
+          if(first_update)
           {
-            const Number r = rhs_ptr[i] - matvec[i - begin];
-            if(residual_flags[i / chunk_size])
-              residual[i] = r;
             if(compute_norm)
-              residual_sqr += r * r;
-            new_solution[i] = first_update ?
-                                factor1_plus_1 * solution_ptr[i] :
-                                factor1_plus_1 * solution_ptr[i] - factor1 * new_solution[i];
+              run(std::true_type(), std::true_type());
+            else
+              run(std::true_type(), std::false_type());
           }
+          else if(compute_norm)
+            run(std::false_type(), std::true_type());
+          else
+            run(std::false_type(), std::false_type());
         };
       matrix->vmult_scratch_with_block_update(
         solution, after_loop, rhs, global_residual, solution_old, factor2);
@@ -1052,6 +1062,63 @@ private:
                               factor2);
     }
     return residual_norm;
+  }
+
+  // Part of apply_embedded_block() on the range [begin, end) with A x^n in
+  // matvec (from entry 'begin'): r = b - A x^n, stored in 'residual' for the
+  // chunks flagged in residual_flags, and w = (1 + f_1) x^n - f_1 x^{n-1}
+  // stored over x^{n-1} in new_solution (not read in the first update).
+  // The range starts at a multiple of the SIMD width, so each vector lies
+  // within one chunk. Returns the sum of the squares of r if requested.
+  template<bool first_update, bool compute_norm>
+  static Number
+  embedded_block_update(const unsigned int    begin,
+                        const unsigned int    end,
+                        const Number          factor1,
+                        const Number *        matvec,
+                        const Number *        rhs,
+                        const Number *        solution,
+                        Number *              new_solution,
+                        Number *              residual,
+                        const unsigned char * residual_flags)
+  {
+    constexpr unsigned int n_lanes    = dealii::VectorizedArray<Number>::size();
+    constexpr unsigned int chunk_size = ScratchMatrixVectorProduct<Number>::chunk_size;
+    static_assert(chunk_size % n_lanes == 0, "A vector must lie within a chunk");
+    const Number                    factor1_plus_1 = 1. + factor1;
+    const unsigned int              end_regular    = begin + (end - begin) / n_lanes * n_lanes;
+    dealii::VectorizedArray<Number> sum            = 0;
+    for(unsigned int i = begin; i < end_regular; i += n_lanes)
+    {
+      dealii::VectorizedArray<Number> r, a, x;
+      r.load(rhs + i);
+      a.load(matvec + i - begin);
+      r -= a;
+      if(residual_flags[i / chunk_size])
+        r.store(residual + i);
+      if constexpr(compute_norm)
+        sum += r * r;
+      x.load(solution + i);
+      if constexpr(first_update)
+        (factor1_plus_1 * x).store(new_solution + i);
+      else
+      {
+        dealii::VectorizedArray<Number> x_old;
+        x_old.load(new_solution + i);
+        (factor1_plus_1 * x - factor1 * x_old).store(new_solution + i);
+      }
+    }
+    for(unsigned int i = end_regular; i < end; ++i)
+    {
+      const Number r = rhs[i] - matvec[i - begin];
+      if(residual_flags[i / chunk_size])
+        residual[i] = r;
+      if constexpr(compute_norm)
+        sum[i - end_regular] += r * r;
+      new_solution[i] = first_update ? factor1_plus_1 * solution[i] :
+                                       factor1_plus_1 * solution[i] - factor1 * new_solution[i];
+    }
+    return sum.sum();
   }
 
   // Plain Chebyshev iteration on whole vectors with the operator's vmult()

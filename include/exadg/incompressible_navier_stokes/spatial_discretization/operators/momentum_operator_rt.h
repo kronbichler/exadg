@@ -270,15 +270,6 @@ public:
                              std::to_string(first_constrained_dof) + " vs " +
                              std::to_string(n_unconstrained_owned_dofs)));
 
-      // Assign DoF numbers for the unconstrained degrees of freedom only
-      std::pair<types::global_dof_index, types::global_dof_index> positions =
-        Utilities::MPI::partial_and_total_sum(n_unconstrained_owned_dofs, comm);
-      std::vector<types::global_dof_index> dof_numbers(locally_owned_dofs.n_elements(),
-                                                       numbers::invalid_dof_index);
-      types::global_dof_index              counter = positions.first;
-      for(unsigned int i = 0; i < n_unconstrained_owned_dofs; ++i)
-        dof_numbers[i] = counter++;
-
       // Extract ghost entries for which we need to query the vector entries
       // stored on remote processes - we do not know the start indices of the
       // respective processes even though we could query the DoF index owner
@@ -338,33 +329,10 @@ public:
           dof_indices_per_entity[cell][2 * dim][v] = local_dof_indices[start_cell_dofs];
         }
 
-      IndexSet ghost_index_set(locally_owned_dofs.size());
-      ghost_index_set.add_indices(ghost_indices.begin(), ghost_indices.end());
-      ghost_index_set.compress();
-      Utilities::MPI::Partitioner partitioner_dofs(locally_owned_dofs, ghost_index_set, comm);
-
-      std::vector<types::global_dof_index> tmp_array(partitioner_dofs.n_import_indices());
-      std::vector<types::global_dof_index> numbers_ghosts(partitioner_dofs.n_ghost_indices());
-      std::vector<MPI_Request>             requests;
-      partitioner_dofs.export_to_ghosted_array_start(3,
-                                                     make_const_array_view(dof_numbers),
-                                                     make_array_view(tmp_array),
-                                                     make_array_view(numbers_ghosts),
-                                                     requests);
-      partitioner_dofs.export_to_ghosted_array_finish(make_array_view(numbers_ghosts), requests);
-
-      IndexSet owned_dofs(positions.second);
-      owned_dofs.add_range(positions.first, positions.first + n_unconstrained_owned_dofs);
-      std::vector<types::global_dof_index> compressed_ghost;
-      compressed_ghost.reserve(numbers_ghosts.size());
-      for(const types::global_dof_index a : numbers_ghosts)
-        if(a != numbers::invalid_dof_index)
-          compressed_ghost.push_back(a);
-      IndexSet ghost_dofs(positions.second);
-      ghost_dofs.add_indices(compressed_ghost.begin(), compressed_ghost.end());
-      ghost_dofs.compress();
-
-      partitioner = std::make_shared<Utilities::MPI::Partitioner>(owned_dofs, ghost_dofs, comm);
+      // DoF numbers for the unconstrained degrees of freedom only
+      Helper::UnconstrainedNumbering numbering;
+      numbering.reinit(locally_owned_dofs, n_unconstrained_owned_dofs, ghost_indices, comm);
+      partitioner = numbering.get_partitioner();
 
       {
         ndarray<unsigned int, 2 * dim, n_lanes> default_argument;
@@ -398,20 +366,11 @@ public:
 
           for(unsigned int f = 0; f < 2 * dim + 1; ++f)
           {
-            const types::global_dof_index index    = dof_indices_per_entity[cell][f][v];
-            const unsigned int            my_index = partitioner_dofs.global_to_local(index);
-            types::global_dof_index       number_compressed;
-            if(my_index < locally_owned_dofs.n_elements())
-              number_compressed = dof_numbers[my_index];
-            else
-              number_compressed = numbers_ghosts[my_index - dof_numbers.size()];
-            Assert(number_compressed != numbers::invalid_dof_index ||
+            const types::global_dof_index index = dof_indices_per_entity[cell][f][v];
+            dof_indices[cell][f][v]             = numbering.new_local_index(index);
+            Assert(dof_indices[cell][f][v] != numbers::invalid_unsigned_int ||
                      constraints.is_constrained(index),
                    ExcInternalError());
-            if(number_compressed != numbers::invalid_dof_index)
-              dof_indices[cell][f][v] = partitioner->global_to_local(number_compressed);
-            else
-              dof_indices[cell][f][v] = numbers::invalid_unsigned_int;
           }
 
           cell_indices[matrix_free.get_cell_iterator(cell, v)->active_cell_index()] =
