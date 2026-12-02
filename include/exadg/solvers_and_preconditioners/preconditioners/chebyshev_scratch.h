@@ -855,20 +855,23 @@ private:
               const bool           compute_final_norm,
               const FirstProduct * first_product = nullptr) const
   {
-    constexpr bool has_first_product     = !std::is_same_v<FirstProduct, std::nullptr_t>;
-    using VectorizedArrayType            = dealii::VectorizedArray<Number>;
-    const unsigned int n_dofs            = matrix->n_dofs_per_cell();
-    const bool         fourth_kind       = data.polynomial_type != PolynomialType::first_kind;
-    const double       rho               = data.max_eigenvalue;
-    const Number       factor_first_step = fourth_kind ? 4. / (3. * rho) : 1. / theta;
+    constexpr bool has_first_product         = !std::is_same_v<FirstProduct, std::nullptr_t>;
+    using VectorizedArrayType                = dealii::VectorizedArray<Number>;
+    constexpr unsigned int n_lanes           = VectorizedArrayType::size();
+    const unsigned int     n_dofs            = matrix->n_dofs_per_cell();
+    const bool             fourth_kind       = data.polynomial_type != PolynomialType::first_kind;
+    const double           rho               = data.max_eigenvalue;
+    const Number           factor_first_step = fourth_kind ? 4. / (3. * rho) : 1. / theta;
     if(block_buffer.size() < 3 * n_dofs)
       block_buffer.resize_fast(3 * n_dofs);
-    VectorizedArrayType * residual     = block_buffer.data();
-    VectorizedArrayType * sol          = block_buffer.data() + n_dofs;
-    VectorizedArrayType * sol_old      = block_buffer.data() + 2 * n_dofs;
-    const Number *        rhs_ptr      = rhs.begin();
-    const unsigned int    n_batches    = matrix->n_cell_batches();
-    double                residual_sqr = 0;
+    VectorizedArrayType *             residual = block_buffer.data();
+    VectorizedArrayType *             sol      = block_buffer.data() + n_dofs;
+    std::array<unsigned int, n_lanes> offsets;
+    for(unsigned int i = 0; i < n_lanes; ++i)
+      offsets[i] = i * n_dofs;
+    const Number *     rhs_ptr      = rhs.begin();
+    const unsigned int n_batches    = matrix->n_cell_batches();
+    double             residual_sqr = 0;
 
     const auto iterate = [&](const bool   first_update,
                              const bool   compute_norm,
@@ -879,29 +882,68 @@ private:
       residual_sqr                = 0;
       const auto cell_function    = [&](const unsigned int cell, VectorizedArrayType * matvec) {
         matrix->read_cell_dofs(cell, rhs_ptr, residual);
+        VectorizedArrayType sum = VectorizedArrayType();
         for(unsigned int i = 0; i < n_dofs; ++i)
-          residual[i] -= matvec[i];
-        if(compute_norm)
         {
-          VectorizedArrayType sum = VectorizedArrayType();
-          for(unsigned int i = 0; i < n_dofs; ++i)
+          residual[i] -= matvec[i];
+          if(compute_norm)
             sum += residual[i] * residual[i];
-          for(unsigned int v = 0; v < matrix->n_active_lanes(cell); ++v)
-            residual_sqr += sum[v];
         }
+        if(compute_norm)
+          residual_sqr += sum.sum();
         matrix->apply_block_inverse_cell(cell, residual);
-        matrix->read_cell_dofs(cell, solution_ptr, sol);
-        const Number factor1_plus_1 = 1. + factor1;
-        if(first_update)
-          for(unsigned int i = 0; i < n_dofs; ++i)
-            residual[i] = factor1_plus_1 * sol[i] + factor2 * residual[i];
+        dealii::vectorized_transpose_and_store(false, n_dofs, residual, offsets.data(), &sol[0][0]);
+        const std::array<unsigned int, n_lanes> cell_indices = matrix->get_dof_indices()[cell];
+        bool                                    contiguous   = true;
+        for(unsigned int i = 1; i < n_lanes; ++i)
+          if(cell_indices[i] != cell_indices[0] + i * n_dofs)
+          {
+            contiguous = false;
+            break;
+          }
+
+        const Number   factor1_plus_1 = 1. + factor1;
+        if(contiguous)
+        {
+          const Number * sol_ptr        = solution_ptr + cell_indices[0];
+          const Number * res_ptr        = &sol[0][0];
+          Number *       new_sol_ptr    = new_solution + cell_indices[0];
+          if(first_update)
+          {
+            DEAL_II_OPENMP_SIMD_PRAGMA
+            for(unsigned int i = 0; i < n_dofs * n_lanes; ++i)
+              new_sol_ptr[i] = factor1_plus_1 * sol_ptr[i] + factor2 * res_ptr[i];
+          }
+          else
+          {
+            DEAL_II_OPENMP_SIMD_PRAGMA
+            for(unsigned int i = 0; i < n_dofs * n_lanes; ++i)
+              new_sol_ptr[i] =
+                factor1_plus_1 * sol_ptr[i] - factor1 * new_sol_ptr[i] + factor2 * res_ptr[i];
+          }
+        }
         else
         {
-          matrix->read_cell_dofs(cell, new_solution, sol_old);
-          for(unsigned int i = 0; i < n_dofs; ++i)
-            residual[i] = factor1_plus_1 * sol[i] - factor1 * sol_old[i] + factor2 * residual[i];
+          for(unsigned int lane = 0; lane < matrix->n_active_lanes(cell); ++lane)
+          {
+            const Number * sol_ptr        = solution_ptr + cell_indices[lane];
+            const Number * res_ptr        = &sol[0][0] + lane * n_dofs;
+            Number *       new_sol_ptr    = new_solution + cell_indices[lane];
+            if(first_update)
+            {
+              DEAL_II_OPENMP_SIMD_PRAGMA
+              for(unsigned int i = 0; i < n_dofs; ++i)
+                new_sol_ptr[i] = factor1_plus_1 * sol_ptr[i] + factor2 * res_ptr[i];
+            }
+            else
+            {
+              DEAL_II_OPENMP_SIMD_PRAGMA
+              for(unsigned int i = 0; i < n_dofs; ++i)
+                new_sol_ptr[i] =
+                  factor1_plus_1 * sol_ptr[i] - factor1 * new_sol_ptr[i] + factor2 * res_ptr[i];
+            }
+          }
         }
-        matrix->write_cell_dofs(cell, residual, new_solution);
       };
       if constexpr(has_first_product)
       {
