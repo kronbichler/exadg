@@ -1108,17 +1108,21 @@ private:
         (factor1_plus_1 * x - factor1 * x_old).store(new_solution + i);
       }
     }
+    Number result = 0;
+    if constexpr(compute_norm)
+      for(unsigned int v = 0; v < n_lanes; ++v)
+        result += sum[v];
     for(unsigned int i = end_regular; i < end; ++i)
     {
       const Number r = rhs[i] - matvec[i - begin];
       if(residual_flags[i / chunk_size])
         residual[i] = r;
       if constexpr(compute_norm)
-        sum[i - end_regular] += r * r;
+        result += r * r;
       new_solution[i] = first_update ? factor1_plus_1 * solution[i] :
                                        factor1_plus_1 * solution[i] - factor1 * new_solution[i];
     }
-    return sum.sum();
+    return result;
   }
 
   // Plain Chebyshev iteration on whole vectors with the operator's vmult()

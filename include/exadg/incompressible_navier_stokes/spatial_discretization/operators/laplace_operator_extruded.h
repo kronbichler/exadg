@@ -945,7 +945,7 @@ public:
   initialize_dof_vector(VectorType & vec) const
   {
     if(patch)
-      vec.reinit(patch->get_partitioner());
+      vec.reinit(patch->get_partitioner(), patch->get_communicator_sm());
     else if(comm_sm)
       vec.reinit(vector_partitioner, *comm_sm);
     else
@@ -1681,6 +1681,9 @@ public:
       patch.reset();
       return false;
     }
+    // the shared-memory exchange of set_shared_memory()
+    if(comm_sm)
+      layout->set_shared_memory(*comm_sm, *comm_exchange, *comm_exchange_sm);
     patch = layout;
     return true;
   }
@@ -5956,7 +5959,13 @@ public:
       timings[10] += 1;
     Timer time;
 
-    dst = 0;
+    // with the patch layout, the blocks of dst are zeroed or stored at their
+    // first write in the cell loop, see do_residual_operation(), which
+    // avoids a separate pass through dst
+    if(!fe_operator.uses_patch_layout())
+      dst = 0;
+    else if(dst.has_ghost_elements())
+      dst.zero_out_ghost_values();
 
     const unsigned int n_cell_batches = dof_indices.size();
 
@@ -7393,7 +7402,14 @@ private:
       quad_values[i] -= out_values[i];
     // restriction as the transpose of the prolongation
     dg_to_fe_transpose<degree + 1>(quad_values);
-    fe_operator.template distribute_local_to_global<degree>(cell, quad_values, dst);
+    // with the patch layout, the cell batches are the patch batches, run
+    // in order by vmult_residual_and_restrict_to_fe()
+    if(fe_operator.uses_patch_layout())
+      fe_operator.get_patch_layout().template add_cell_zeroing<degree>(cell,
+                                                                       quad_values,
+                                                                       dst.begin());
+    else
+      fe_operator.template distribute_local_to_global<degree>(cell, quad_values, dst);
   }
 
   // Apply the operator on a cell batch and add the result into the array

@@ -32,6 +32,7 @@
 #include <deal.II/matrix_free/evaluation_kernels.h>
 #include <deal.II/matrix_free/fe_evaluation.h>
 #include <deal.II/matrix_free/matrix_free.h>
+#include <deal.II/matrix_free/vector_data_exchange.h>
 
 #include <exadg/incompressible_navier_stokes/spatial_discretization/operators/extruded_mapping_info.h>
 
@@ -41,6 +42,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstring>
 #include <map>
 #include <numeric>
@@ -293,7 +295,10 @@ struct LaneShift<double, 4>
  * the local ones; the exchanges of the operator only send the nodes actually
  * read (Partitioner::set_ghost_indices() with a larger set). The
  * update_ghost_values() and compress() of the vectors themselves are correct
- * as well, but send the whole blocks.
+ * as well, but send the whole blocks. With shared memory, see
+ * set_shared_memory(), vmult() and the block step read the blocks of the
+ * owners on the same node directly from their arrays, and only the entries
+ * of owners on other nodes go through the ghost range.
  *
  * The patch batches define the order of the cells for all users of the
  * level, see get_cell_level_index().
@@ -351,6 +356,40 @@ public:
     return partitioner_large;
   }
 
+  // Exchange with the processes on the same node through shared memory, as
+  // in LaplaceOperatorFE::set_shared_memory(): 'comm_sm' is the communicator
+  // of the node, in which the vectors are allocated, the other two are
+  // duplicates of the global and the node communicator for the messages.
+  // Call after setup().
+  void
+  set_shared_memory(const MPI_Comm comm_sm_in,
+                    const MPI_Comm comm_exchange,
+                    const MPI_Comm comm_exchange_sm)
+  {
+    auto part =
+      std::make_shared<Utilities::MPI::Partitioner>(partitioner_large->locally_owned_range(),
+                                                    comm_exchange);
+    part->set_ghost_indices(partitioner_small->ghost_indices(), partitioner_large->ghost_indices());
+    sm_exchange =
+      std::make_shared<internal::MatrixFreeFunctions::VectorDataExchange::Full>(part,
+                                                                                comm_exchange_sm);
+    comm_sm        = comm_sm_in;
+    n_sm_processes = Utilities::MPI::n_mpi_processes(comm_sm);
+    // a reinit with the same partitioner would keep the old storage
+    accumulation = VectorType();
+    accumulation.reinit(partitioner_large, comm_sm);
+    setup_direct_reads();
+    import_storage.resize_fast(
+      std::max(sm_exchange->n_import_indices(), partitioner_remote->n_import_indices()));
+  }
+
+  // node communicator of the vectors (MPI_COMM_SELF without shared memory)
+  MPI_Comm
+  get_communicator_sm() const
+  {
+    return comm_sm;
+  }
+
   unsigned int
   n_batches() const
   {
@@ -381,6 +420,27 @@ public:
     if(vec.has_ghost_elements())
       return;
     Number * data = const_cast<Number *>(vec.begin());
+    if(sm_exchange)
+    {
+      // with shared memory: the entries of processes on the same node are
+      // copied from their arrays, only the others are sent
+      AssertThrow(vec.shared_vector_data().size() == n_sm_processes,
+                  ExcMessage("The vector must be allocated in shared memory, see "
+                             "LaplaceOperatorFE::initialize_dof_vector()"));
+      sm_exchange->export_to_ghosted_array_start(exchange_channel,
+                                                 ArrayView<const Number>(data, n_owned),
+                                                 vec.shared_vector_data(),
+                                                 ArrayView<Number>(data + n_owned, n_ghost_storage),
+                                                 ArrayView<Number>(import_storage.data(),
+                                                                   import_storage.size()),
+                                                 exchange_requests);
+      sm_exchange->export_to_ghosted_array_finish(ArrayView<const Number>(data, n_owned),
+                                                  vec.shared_vector_data(),
+                                                  ArrayView<Number>(data + n_owned,
+                                                                    n_ghost_storage),
+                                                  exchange_requests);
+      return;
+    }
     partitioner_small->export_to_ghosted_array_start<Number>(
       exchange_channel,
       ArrayView<const Number>(data, n_owned),
@@ -413,6 +473,28 @@ public:
   compress_add(VectorType & vec) const
   {
     Number * data = vec.begin();
+    if(sm_exchange)
+    {
+      AssertThrow(vec.shared_vector_data().size() == n_sm_processes,
+                  ExcMessage("The vector must be allocated in shared memory, see "
+                             "LaplaceOperatorFE::initialize_dof_vector()"));
+      sm_exchange->import_from_ghosted_array_start(
+        VectorOperation::add,
+        exchange_channel,
+        ArrayView<const Number>(data, n_owned),
+        vec.shared_vector_data(),
+        ArrayView<Number>(data + n_owned, n_ghost_storage),
+        ArrayView<Number>(import_storage.data(), import_storage.size()),
+        exchange_requests);
+      sm_exchange->import_from_ghosted_array_finish(
+        VectorOperation::add,
+        ArrayView<Number>(data, n_owned),
+        vec.shared_vector_data(),
+        ArrayView<Number>(data + n_owned, n_ghost_storage),
+        ArrayView<const Number>(import_storage.data(), import_storage.size()),
+        exchange_requests);
+      return;
+    }
     partitioner_small->import_from_ghosted_array_start<Number>(
       VectorOperation::add,
       exchange_channel,
@@ -434,8 +516,11 @@ public:
   void
   read_cell(const unsigned int p, const Number * src, VA * values) const
   {
+    const Number * ptr[8];
+    for(unsigned int nb = 0; nb < 8; ++nb)
+      ptr[nb] = src + batches[p].vec[nb];
     with_row_type(batches[p].row_type,
-                  [&](auto RT) { read_fast<k, decltype(RT)::value>(src, batches[p], values); });
+                  [&](auto RT) { read_fast<k, decltype(RT)::value>(ptr, values); });
   }
 
   // Add the values at all nodes of the cells into dst (including the ghost
@@ -449,6 +534,34 @@ public:
       targets[nb] = dst + batches[p].vec[nb];
     with_row_type(batches[p].row_type,
                   [&](auto RT) { write_fast<k, decltype(RT)::value>(values, targets); });
+  }
+
+  // Like add_cell(), for a loop over all batches p = 0, 1, ... in order
+  // into a vector whose owned entries need not be zero before: as in
+  // vmult(), a block is stored by its own batch if that is the first one
+  // writing into it, otherwise zeroed before its first write. The ghost
+  // range of dst must be zero, as after compress_add() or
+  // zero_out_ghost_values().
+  template<int k>
+  void
+  add_cell_zeroing(const unsigned int p, const VA * values, Number * dst) const
+  {
+    for(unsigned int i = vmult_zero_index[p]; i < vmult_zero_index[p + 1]; ++i)
+    {
+      const Batch & t = batches[vmult_zero_list[i]];
+      std::memset(dst + t.vec[0], 0, t.n_values * sizeof(Number));
+    }
+    const Batch & b = batches[p];
+    Number *      targets[8];
+    for(unsigned int nb = 0; nb < 8; ++nb)
+      targets[nb] = dst + b.vec[nb];
+    with_row_type(b.row_type, [&](auto RT) {
+      constexpr int rt = decltype(RT)::value;
+      if(b.own_first)
+        write_fast<k, rt, true>(values, targets);
+      else
+        write_fast<k, rt>(values, targets);
+    });
   }
 
   // Read the nodes of the own box of each cell, zero at the other nodes, or
@@ -694,17 +807,16 @@ private:
     return ((a2 - 1) * (k + int(bottom)) + a1 - 1 + int(bottom)) * k + a0 - 1;
   }
 
+  // Read the nodes of a batch of row type rt from the blocks given by the
+  // pointers per neighbor (own block at index 0)
   template<int k, int rt>
   void
-  read_fast(const Number * src, const Batch & b, VA * values) const
+  read_fast(const Number * const * ptr, VA * values) const
   {
     using S                     = PatchInternal::LaneShift<Number, n_lanes>;
     constexpr bool bottom       = rt == 0;
     constexpr bool below_bottom = rt == 1;
     constexpr int  n1           = k + 1;
-    const Number * ptr[8];
-    for(unsigned int nb = 0; nb < 8; ++nb)
-      ptr[nb] = src + b.vec[nb];
     for(int i2 = 0; i2 < n1; ++i2)
     {
       const bool sz = i2 == 0;
@@ -839,12 +951,205 @@ private:
     });
   }
 
+  // Set up the direct reads after set_shared_memory(), see read_sources.
+  // Collective on comm_sm.
+  void
+  setup_direct_reads()
+  {
+    using global_index       = types::global_dof_index;
+    const MPI_Comm     comm  = partitioner_large->get_mpi_communicator();
+    const unsigned int my_sm = Utilities::MPI::this_mpi_process(comm_sm);
+    AssertThrow(n_sm_processes <= 65536, ExcNotImplemented());
+
+    // ranks in 'comm' of the processes of the node, and their range starts
+    std::map<unsigned int, unsigned int> sm_rank_of;
+    {
+      std::vector<int> sm_ranks(n_sm_processes), ranks(n_sm_processes);
+      std::iota(sm_ranks.begin(), sm_ranks.end(), 0);
+      MPI_Group group_sm, group;
+      int       ierr = MPI_Comm_group(comm_sm, &group_sm);
+      AssertThrowMPI(ierr);
+      ierr = MPI_Comm_group(comm, &group);
+      AssertThrowMPI(ierr);
+      ierr =
+        MPI_Group_translate_ranks(group_sm, n_sm_processes, sm_ranks.data(), group, ranks.data());
+      AssertThrowMPI(ierr);
+      MPI_Group_free(&group_sm);
+      MPI_Group_free(&group);
+      for(unsigned int r = 0; r < n_sm_processes; ++r)
+        sm_rank_of[ranks[r]] = r;
+    }
+    const std::vector<global_index> starts =
+      Utilities::MPI::all_gather(comm_sm, partitioner_large->local_range().first);
+
+    // owner of each entry of the ghost range
+    std::vector<unsigned int> owner(n_ghost_storage);
+    {
+      unsigned int i = 0;
+      for(const auto & [rank, count] : partitioner_large->ghost_targets())
+        for(unsigned int c = 0; c < count; ++c)
+          owner[i++] = rank;
+    }
+
+    // neighbor blocks of owners on the node are read from their arrays
+    std::vector<bool> read_from(n_sm_processes, false);
+    read_sources.resize(batches.size());
+    for(unsigned int p = 0; p < batches.size(); ++p)
+    {
+      const Batch & b  = batches[p];
+      ReadSource &  rs = read_sources[p];
+      for(unsigned int nb = 0; nb < 8; ++nb)
+      {
+        rs.rank[nb]   = my_sm;
+        rs.offset[nb] = b.vec[nb];
+        if((b.row_type == 0 && (nb & 2)) || b.vec[nb] < n_owned)
+          continue;
+        const auto it = sm_rank_of.find(owner[b.vec[nb] - n_owned]);
+        if(it == sm_rank_of.end())
+          continue;
+        rs.rank[nb]           = it->second;
+        rs.offset[nb]         = partitioner_large->local_to_global(b.vec[nb]) - starts[it->second];
+        read_from[it->second] = true;
+      }
+    }
+    read_ranks.clear();
+    for(unsigned int r = 0; r < n_sm_processes; ++r)
+      if(read_from[r])
+        read_ranks.push_back(r);
+    source_bases.resize(n_sm_processes);
+
+    // exchange of the entries read from owners on other nodes
+    {
+      std::vector<global_index> remote_indices;
+      auto                      index = partitioner_small->ghost_indices().begin();
+      for(const auto & [rank, count] : partitioner_small->ghost_targets())
+        for(unsigned int c = 0; c < count; ++c, ++index)
+          if(sm_rank_of.find(rank) == sm_rank_of.end())
+            remote_indices.push_back(*index);
+      IndexSet remote_set(partitioner_large->size());
+      remote_set.add_indices(remote_indices.begin(), remote_indices.end());
+      auto part =
+        std::make_shared<Utilities::MPI::Partitioner>(partitioner_large->locally_owned_range(),
+                                                      comm);
+      part->set_ghost_indices(remote_set, partitioner_large->ghost_indices());
+      partitioner_remote = part;
+      ghost_ranges_remote.clear();
+      for(const auto & range : part->ghost_indices_within_larger_ghost_set())
+        ghost_ranges_remote.emplace_back(range.first, range.second);
+    }
+
+    // flags of the calls entered, one cache line per process
+    {
+      const unsigned int n_flag = 64 / sizeof(Number);
+      sync_flags                = VectorType();
+      sync_flags.reinit(std::make_shared<Utilities::MPI::Partitioner>(n_flag, 0, comm), comm_sm);
+      flags.resize(n_sm_processes);
+      for(unsigned int r = 0; r < n_sm_processes; ++r)
+      {
+        flags[r] = reinterpret_cast<std::uint64_t *>(
+          const_cast<Number *>(sync_flags.shared_vector_data()[r].data()));
+        AssertThrow(reinterpret_cast<std::uintptr_t>(flags[r]) % 8 == 0, ExcInternalError());
+      }
+      n_calls = 0;
+      // all flags are zero before any process signals
+      const int ierr = MPI_Barrier(comm_sm);
+      AssertThrowMPI(ierr);
+    }
+  }
+
+  // Signal that this process entered the next call of vmult() or the block
+  // step, so all its writes before are visible to the other processes of
+  // the node; with 'wait', wait until the processes read from entered it,
+  // too. The other direction, that no process of the node still reads an
+  // array of this process when it writes there again, follows from the
+  // compress at the end of the call: the processes reading from a block
+  // also add contributions to it, and the compress of the owner waits for
+  // their signal sent after their cell loop.
+  void
+  signal_call(const bool wait) const
+  {
+    if(!partitioner_remote)
+      return;
+    ++n_calls;
+    // also orders non-temporal stores, as used by memcpy/memset for large
+    // arrays
+    _mm_sfence();
+    __atomic_store_n(flags[Utilities::MPI::this_mpi_process(comm_sm)], n_calls, __ATOMIC_RELEASE);
+    if(wait)
+      for(const unsigned int r : read_ranks)
+        while(__atomic_load_n(flags[r], __ATOMIC_ACQUIRE) < n_calls)
+          _mm_pause();
+  }
+
+  // Prepare the reads of src in vmult() and the block step. Returns true if
+  // the blocks of the owners on the node are read directly from their
+  // arrays (with shared memory and src without ghost values set by the
+  // vector itself), with the ghost update only for the other entries.
+  bool
+  start_source_reads(const VectorType & src) const
+  {
+    const bool direct = partitioner_remote && !src.has_ghost_elements();
+    if(!direct)
+    {
+      signal_call(false);
+      update_ghost_values(src);
+      return false;
+    }
+    AssertThrow(src.shared_vector_data().size() == n_sm_processes,
+                ExcMessage("The vector must be allocated in shared memory, see "
+                           "LaplaceOperatorFE::initialize_dof_vector()"));
+    Number * data = const_cast<Number *>(src.begin());
+    partitioner_remote->export_to_ghosted_array_start<Number>(
+      exchange_channel,
+      ArrayView<const Number>(data, n_owned),
+      ArrayView<Number>(import_storage.data(), import_storage.size()),
+      ArrayView<Number>(data + n_owned, n_ghost_storage),
+      exchange_requests);
+    signal_call(true);
+    for(unsigned int r = 0; r < n_sm_processes; ++r)
+      source_bases[r] = src.shared_vector_data()[r].data();
+    partitioner_remote->export_to_ghosted_array_finish<Number>(ArrayView<Number>(data + n_owned,
+                                                                                 n_ghost_storage),
+                                                               exchange_requests);
+    return true;
+  }
+
+  // Pointers to the blocks read by batch p, see start_source_reads()
+  const Number * const *
+  source_pointers(const bool direct, const VectorType & src, const unsigned int p) const
+  {
+    if(direct)
+    {
+      const ReadSource & rs = read_sources[p];
+      for(unsigned int nb = 0; nb < 8; ++nb)
+        source_ptr[nb] = source_bases[rs.rank[nb]] + rs.offset[nb];
+    }
+    else
+      for(unsigned int nb = 0; nb < 8; ++nb)
+        source_ptr[nb] = src.begin() + batches[p].vec[nb];
+    return source_ptr;
+  }
+
+  // Zero the ghost entries set by start_source_reads()
+  void
+  finish_source_reads(const bool direct, const VectorType & src) const
+  {
+    if(!direct)
+    {
+      zero_out_ghost_values(src);
+      return;
+    }
+    Number * ghosts = const_cast<Number *>(src.begin()) + n_owned;
+    for(const auto & [begin, end] : ghost_ranges_remote)
+      std::memset(ghosts + begin, 0, (end - begin) * sizeof(Number));
+  }
+
   template<int k>
   void
   do_vmult(VectorType & dst, const VectorType & src) const
   {
     const bool src_had_ghosts = src.has_ghost_elements();
-    update_ghost_values(src);
+    const bool direct         = start_source_reads(src);
     // a ghost range filled by the vector's own update_ghost_values()
     if(dst.has_ghost_elements())
       dst.zero_out_ghost_values();
@@ -866,7 +1171,7 @@ private:
         targets[nb] = dst.begin() + b.vec[nb];
       with_row_type(b.row_type, [&](auto RT) {
         constexpr int rt = decltype(RT)::value;
-        read_fast<k, rt>(src.begin(), b, values);
+        read_fast<k, rt>(source_pointers(direct, src, p), values);
         cell_operation<k>(p, values);
         if(b.own_first)
           write_fast<k, rt, true>(values, targets);
@@ -876,7 +1181,7 @@ private:
     }
     compress_add(dst);
     if(!src_had_ghosts)
-      zero_out_ghost_values(src);
+      finish_source_reads(direct, src);
   }
 
   template<int k, typename AfterLoop>
@@ -891,9 +1196,9 @@ private:
     // which keeps the blocks in the ring buffer for about two sheets of
     // batches; the ghost update is finished before the loop and the
     // compress started after it
-    const bool src_had_ghosts = src.has_ghost_elements();
-    update_ghost_values(src);
-    constexpr int n_nodes = Utilities::pow(k + 1, dim);
+    const bool    src_had_ghosts = src.has_ghost_elements();
+    const bool    direct         = start_source_reads(src);
+    constexpr int n_nodes        = Utilities::pow(k + 1, dim);
     VA            values[n_nodes];
     Number *      acc    = accumulation.begin();
     Number *      ring_p = ring.data();
@@ -910,7 +1215,7 @@ private:
         targets[nb] = ((b.in_ring >> nb) & 1) ? ring_p + b.acc[nb] : acc + b.acc[nb];
       with_row_type(b.row_type, [&](auto RT) {
         constexpr int rt = decltype(RT)::value;
-        read_fast<k, rt>(src.begin(), b, values);
+        read_fast<k, rt>(source_pointers(direct, src, p), values);
         cell_operation<k>(p, values);
         if(b.own_first)
           write_fast<k, rt, true>(values, targets);
@@ -933,7 +1238,7 @@ private:
         std::memset(a, 0, batches[t].n_values * sizeof(Number));
     }
     if(!src_had_ghosts)
-      zero_out_ghost_values(src);
+      finish_source_reads(direct, src);
   }
 
   template<int k, typename AfterLoop>
@@ -1052,6 +1357,30 @@ private:
   std::shared_ptr<const Utilities::MPI::Partitioner> partitioner_small;
   std::vector<std::pair<unsigned int, unsigned int>> ghost_ranges;
   static constexpr unsigned int                      exchange_channel = 7;
+  // shared-memory exchange, see set_shared_memory()
+  std::shared_ptr<const internal::MatrixFreeFunctions::VectorDataExchange::Full> sm_exchange;
+  MPI_Comm     comm_sm        = MPI_COMM_SELF;
+  unsigned int n_sm_processes = 1;
+  // direct reads of the neighbor blocks on the node in vmult() and the
+  // block step, see setup_direct_reads(): per batch and neighbor the rank
+  // in comm_sm of the array to read from and the offset there, the
+  // exchange of the entries owned on other nodes, the ranks in comm_sm
+  // read from, and one flag per process in shared memory with the number
+  // of the operator call entered last
+  struct ReadSource
+  {
+    std::array<unsigned int, 8>  offset;
+    std::array<std::uint16_t, 8> rank;
+  };
+  std::vector<ReadSource>                            read_sources;
+  std::shared_ptr<const Utilities::MPI::Partitioner> partitioner_remote;
+  std::vector<std::pair<unsigned int, unsigned int>> ghost_ranges_remote;
+  std::vector<unsigned int>                          read_ranks;
+  VectorType                                         sync_flags;
+  std::vector<std::uint64_t *>                       flags;
+  mutable std::uint64_t                              n_calls = 0;
+  mutable std::vector<const Number *>                source_bases;
+  mutable const Number *                             source_ptr[8];
   mutable AlignedVector<Number>                      import_storage;
   mutable std::vector<MPI_Request>                   exchange_requests;
 
