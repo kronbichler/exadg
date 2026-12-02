@@ -889,8 +889,17 @@ private:
           if(compute_norm)
             sum += residual[i] * residual[i];
         }
+        // only the active lanes: the others hold the data of the first lane
+        // and the operator applied to unrelated entries
         if(compute_norm)
-          residual_sqr += sum.sum();
+        {
+          const unsigned int n_active = matrix->n_active_lanes(cell);
+          if(n_active == n_lanes)
+            residual_sqr += sum.sum();
+          else
+            for(unsigned int v = 0; v < n_active; ++v)
+              residual_sqr += sum[v];
+        }
         matrix->apply_block_inverse_cell(cell, residual);
         dealii::vectorized_transpose_and_store(false, n_dofs, residual, offsets.data(), &sol[0][0]);
         const std::array<unsigned int, n_lanes> cell_indices = matrix->get_dof_indices()[cell];
@@ -902,12 +911,12 @@ private:
             break;
           }
 
-        const Number   factor1_plus_1 = 1. + factor1;
+        const Number factor1_plus_1 = 1. + factor1;
         if(contiguous)
         {
-          const Number * sol_ptr        = solution_ptr + cell_indices[0];
-          const Number * res_ptr        = &sol[0][0];
-          Number *       new_sol_ptr    = new_solution + cell_indices[0];
+          const Number * sol_ptr     = solution_ptr + cell_indices[0];
+          const Number * res_ptr     = &sol[0][0];
+          Number *       new_sol_ptr = new_solution + cell_indices[0];
           if(first_update)
           {
             DEAL_II_OPENMP_SIMD_PRAGMA
@@ -926,9 +935,9 @@ private:
         {
           for(unsigned int lane = 0; lane < matrix->n_active_lanes(cell); ++lane)
           {
-            const Number * sol_ptr        = solution_ptr + cell_indices[lane];
-            const Number * res_ptr        = &sol[0][0] + lane * n_dofs;
-            Number *       new_sol_ptr    = new_solution + cell_indices[lane];
+            const Number * sol_ptr     = solution_ptr + cell_indices[lane];
+            const Number * res_ptr     = &sol[0][0] + lane * n_dofs;
+            Number *       new_sol_ptr = new_solution + cell_indices[lane];
             if(first_update)
             {
               DEAL_II_OPENMP_SIMD_PRAGMA
