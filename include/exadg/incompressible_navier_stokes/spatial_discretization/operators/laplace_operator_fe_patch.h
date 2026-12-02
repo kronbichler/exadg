@@ -35,6 +35,7 @@
 #include <deal.II/matrix_free/vector_data_exchange.h>
 
 #include <exadg/incompressible_navier_stokes/spatial_discretization/operators/extruded_mapping_info.h>
+#include <exadg/incompressible_navier_stokes/spatial_discretization/operators/local_shape_data.h>
 
 #if defined(__AVX512F__) || defined(__AVX2__)
 #  include <immintrin.h>
@@ -603,25 +604,10 @@ public:
   cell_operation(const unsigned int p, VA * values) const
   {
     const auto & shape_data = matrix_free->get_shape_info().data[0];
-    dealii::internal::FEEvaluationImplBasisChange<dealii::internal::evaluate_evenodd,
-                                                  dealii::internal::EvaluatorQuantity::value,
-                                                  dim,
-                                                  k + 1,
-                                                  k + 1>::do_forward(1,
-                                                                     shape_data.shape_values_eo,
-                                                                     values,
-                                                                     values);
+    Helper::basis_change_forward<dim, k + 1, Number>(shape_data.shape_values_eo, values, values);
     compute_cell_lapl<k + 1>(
       shape_data, mapping_patch, p, factor_mass, factor_laplace, values, values);
-    dealii::internal::FEEvaluationImplBasisChange<dealii::internal::evaluate_evenodd,
-                                                  dealii::internal::EvaluatorQuantity::value,
-                                                  dim,
-                                                  k + 1,
-                                                  k + 1>::do_backward(1,
-                                                                      shape_data.shape_values_eo,
-                                                                      false,
-                                                                      values,
-                                                                      values);
+    Helper::basis_change_backward<dim, k + 1, Number>(shape_data.shape_values_eo, values, values);
   }
 
   // --- operations on whole vectors ---
@@ -1283,16 +1269,21 @@ private:
   void
   fast_diagonalization(VA * data, const unsigned int p) const
   {
-    constexpr int  ny = k + int(bottom), n = k * k * ny;
-    VA             tmp[n];
-    const Number * sx = shape_xz.vectors.data();
-    const Number * sy = shapes_y[batches[p].y_shape].vectors.data();
+    constexpr int ny = k + int(bottom), n = k * k * ny;
+    VA            tmp[n];
+    // local copies of the 1D data, see Helper::LocalShapeData
+    const Helper::LocalShapeData<k * k, Number>   local_sx(shape_xz.vectors);
+    const Helper::LocalShapeData<ny * ny, Number> local_sy(shapes_y[batches[p].y_shape].vectors);
+    const Helper::LocalShapeData<k, Number>       local_lx(shape_xz.values);
+    const Helper::LocalShapeData<ny, Number>      local_ly(shapes_y[batches[p].y_shape].values);
+    const Number *                                sx = local_sx.data;
+    const Number *                                sy = local_sy.data;
     apply_1d<k, 1, n, true>(sx, data, tmp);
     apply_1d<ny, k, n, true>(sy, tmp, data);
     apply_1d<k, k * ny, n, true>(sx, data, tmp);
     const VA *     g  = geometry.data() + 4 * p;
-    const Number * lx = shape_xz.values.data();
-    const Number * ly = shapes_y[batches[p].y_shape].values.data();
+    const Number * lx = local_lx.data;
+    const Number * ly = local_ly.data;
     for(int i2 = 0, c = 0; i2 < k; ++i2)
     {
       const VA lz = lx[i2] * g[2] + factor_mass;

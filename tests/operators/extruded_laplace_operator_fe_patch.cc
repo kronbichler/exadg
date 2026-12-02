@@ -63,7 +63,7 @@ struct PatchBlockInverse
 
 template<int degree, typename Number>
 void
-test(const unsigned int n_refinements)
+test(const unsigned int n_refinements, const bool shared_memory = false)
 {
   using VectorType = dealii::LinearAlgebra::distributed::Vector<Number>;
   using VA         = dealii::VectorizedArray<Number>;
@@ -110,6 +110,13 @@ test(const unsigned int n_refinements)
 
   Operator reference, op;
   reference.reinit(*mapping, dof_handler, constraints, categories, dealii::QGauss<1>(degree + 1));
+  // exchange of the patch layout within the shared-memory domain, split
+  // into groups of two processes to combine shared memory and messages
+  if(shared_memory)
+  {
+    op.set_shared_memory(true, 2);
+    pcout << "  with shared-memory exchange" << std::endl;
+  }
   op.reinit(*mapping, dof_handler, constraints, categories, dealii::QGauss<1>(degree + 1));
   std::string message;
   const bool  success = op.setup_patch_layout(constraints, message);
@@ -385,6 +392,8 @@ test(const unsigned int n_refinements)
     }
     make_constraints_coarse();
     Operator reference_coarse, op_coarse;
+    if(shared_memory)
+      op_coarse.set_shared_memory(true, 2);
     reference_coarse.reinit(
       *mapping, dof_coarse, constraints_coarse, categories, dealii::QGauss<1>(degree_coarse + 1));
     op_coarse.reinit(
@@ -462,4 +471,7 @@ main(int argc, char ** argv)
   test<3, double>(2);
   test<3, float>(2);
   test<4, float>(2);
+  test<3, double>(2, true);
+  test<3, float>(2, true);
+  test<4, float>(2, true);
 }

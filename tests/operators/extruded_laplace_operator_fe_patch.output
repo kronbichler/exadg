@@ -103,3 +103,69 @@ FE degree 4, float, 768 cells, 53361 DoFs
   p-transfer prolongation                       : OK
   p-transfer restriction                        : OK
   p-transfer residual restriction               : OK
+FE degree 3, double, 768 cells, 23125 DoFs
+  with shared-memory exchange
+  patch layout set up: yes
+  conversion of the layouts                     : OK
+  vmult                                         : OK
+  inverse diagonal                              : OK
+  block inverse                                 : OK
+  Chebyshev 1st kind, vmult                     : OK
+  Chebyshev 1st kind, step                      : OK
+  Chebyshev 4th kind, vmult                     : OK
+  Chebyshev 4th kind, step                      : OK
+  read_dof_values by patch batch                : OK
+  compute_cell_operation_nodal by patch batch   : OK
+  distribute_local_to_global by patch batch     : OK
+  owned read and distribute                     : OK
+  DG product in the FE order                    : OK
+  DG residual restriction in the FE order       : OK
+  DG prolongation in the FE order               : OK
+  coarse degree 2, patch layout on the coarse level: yes
+  p-transfer prolongation                       : OK
+  p-transfer restriction                        : OK
+  p-transfer residual restriction               : OK
+FE degree 3, float, 768 cells, 23125 DoFs
+  with shared-memory exchange
+  patch layout set up: yes
+  conversion of the layouts                     : OK
+  vmult                                         : OK
+  inverse diagonal                              : OK
+  block inverse                                 : OK
+  Chebyshev 1st kind, vmult                     : OK
+  Chebyshev 1st kind, step                      : OK
+  Chebyshev 4th kind, vmult                     : OK
+  Chebyshev 4th kind, step                      : OK
+  read_dof_values by patch batch                : OK
+  compute_cell_operation_nodal by patch batch   : OK
+  distribute_local_to_global by patch batch     : OK
+  owned read and distribute                     : OK
+  DG product in the FE order                    : OK
+  DG residual restriction in the FE order       : OK
+  DG prolongation in the FE order               : OK
+  coarse degree 2, patch layout on the coarse level: yes
+  p-transfer prolongation                       : OK
+  p-transfer restriction                        : OK
+  p-transfer residual restriction               : OK
+FE degree 4, float, 768 cells, 53361 DoFs
+  with shared-memory exchange
+  patch layout set up: yes
+  conversion of the layouts                     : OK
+  vmult                                         : OK
+  inverse diagonal                              : OK
+  block inverse                                 : OK
+  Chebyshev 1st kind, vmult                     : OK
+  Chebyshev 1st kind, step                      : OK
+  Chebyshev 4th kind, vmult                     : OK
+  Chebyshev 4th kind, step                      : OK
+  read_dof_values by patch batch                : OK
+  compute_cell_operation_nodal by patch batch   : OK
+  distribute_local_to_global by patch batch     : OK
+  owned read and distribute                     : OK
+  DG product in the FE order                    : OK
+  DG residual restriction in the FE order       : OK
+  DG prolongation in the FE order               : OK
+  coarse degree 2, patch layout on the coarse level: yes
+  p-transfer prolongation                       : OK
+  p-transfer restriction                        : OK
+  p-transfer residual restriction               : OK

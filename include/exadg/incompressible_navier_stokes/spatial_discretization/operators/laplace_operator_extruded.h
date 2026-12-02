@@ -50,6 +50,7 @@
 #include <exadg/incompressible_navier_stokes/spatial_discretization/operators/extruded_mapping_info.h>
 #include <exadg/incompressible_navier_stokes/spatial_discretization/operators/face_integral_helper.h>
 #include <exadg/incompressible_navier_stokes/spatial_discretization/operators/laplace_operator_fe_patch.h>
+#include <exadg/incompressible_navier_stokes/spatial_discretization/operators/local_shape_data.h>
 #include <exadg/solvers_and_preconditioners/preconditioners/scratch_matrix_vector_product.h>
 
 
@@ -3158,12 +3159,9 @@ public:
     AssertThrow(factor_laplace != 0, ExcNotImplemented());
     compute_cell_lapl<degree + 1>(
       shape_data, mapping_info, cell, factor_mass, factor_laplace, values, values);
-    dealii::internal::FEEvaluationImplBasisChange<
-      dealii::internal::evaluate_evenodd,
-      dealii::internal::EvaluatorQuantity::value,
-      dim,
-      degree + 1,
-      degree + 1>::do_backward(1, shape_data.shape_values_eo, false, values, values);
+    Helper::basis_change_backward<dim, degree + 1, Number>(shape_data.shape_values_eo,
+                                                           values,
+                                                           values);
   }
 
   // Read the nodal values of a single cell, given by the cell batch and
@@ -3365,24 +3363,15 @@ private:
   {
     const internal::MatrixFreeFunctions::UnivariateShapeData<Number> & shape_data =
       matrix_free.get_shape_info().data[0];
-    dealii::internal::FEEvaluationImplBasisChange<dealii::internal::evaluate_evenodd,
-                                                  dealii::internal::EvaluatorQuantity::value,
-                                                  dim,
-                                                  degree + 1,
-                                                  degree + 1>::do_forward(1,
-                                                                          shape_data
-                                                                            .shape_values_eo,
-                                                                          values,
-                                                                          values);
+    Helper::basis_change_forward<dim, degree + 1, Number>(shape_data.shape_values_eo,
+                                                          values,
+                                                          values);
     AssertThrow(factor_laplace != 0, ExcNotImplemented());
     compute_cell_lapl<degree + 1>(
       shape_data, mapping_info, cell_index, factor_mass, factor_laplace, values, values);
-    dealii::internal::FEEvaluationImplBasisChange<
-      dealii::internal::evaluate_evenodd,
-      dealii::internal::EvaluatorQuantity::value,
-      dim,
-      degree + 1,
-      degree + 1>::do_backward(1, shape_data.shape_values_eo, false, values, values);
+    Helper::basis_change_backward<dim, degree + 1, Number>(shape_data.shape_values_eo,
+                                                           values,
+                                                           values);
   }
 
   // Set up the scratch array of vmult_scratch() with the vertices, lines,
@@ -3626,15 +3615,9 @@ private:
               quad_values[i][v] = src.local_element(dof_indices[i * n_lanes + v]);
         }
 
-      dealii::internal::FEEvaluationImplBasisChange<dealii::internal::evaluate_evenodd,
-                                                    dealii::internal::EvaluatorQuantity::value,
-                                                    dim,
-                                                    degree + 1,
-                                                    degree + 1>::do_forward(1,
-                                                                            shape_data
-                                                                              .shape_values_eo,
-                                                                            quad_values,
-                                                                            quad_values);
+      Helper::basis_change_forward<dim, degree + 1, Number>(shape_data.shape_values_eo,
+                                                            quad_values,
+                                                            quad_values);
     }
     else
       read_dof_values_compressed<degree, n_q_points_1d, 1>(src,
@@ -3658,12 +3641,9 @@ private:
 
     if(degree <= 2)
     {
-      dealii::internal::FEEvaluationImplBasisChange<
-        dealii::internal::evaluate_evenodd,
-        dealii::internal::EvaluatorQuantity::value,
-        dim,
-        degree + 1,
-        degree + 1>::do_backward(1, shape_data.shape_values_eo, false, quad_values, quad_values);
+      Helper::basis_change_backward<dim, degree + 1, Number>(shape_data.shape_values_eo,
+                                                             quad_values,
+                                                             quad_values);
       const unsigned int * dof_indices =
         dst_indices.data() + cell_index * Utilities::pow(degree + 1, dim) * n_lanes;
       const unsigned char * unconstrained =
@@ -6591,15 +6571,9 @@ private:
   fe_to_dg(VectorizedArray<Number> * values) const
   {
     if(fe_basis_change)
-      dealii::internal::FEEvaluationImplBasisChange<dealii::internal::evaluate_evenodd,
-                                                    dealii::internal::EvaluatorQuantity::value,
-                                                    dim,
-                                                    nn,
-                                                    nn>::do_forward(1,
-                                                                    fe_basis_shape_info.data[0]
-                                                                      .shape_values_eo,
-                                                                    values,
-                                                                    values);
+      Helper::basis_change_forward<dim, nn, Number>(fe_basis_shape_info.data[0].shape_values_eo,
+                                                    values,
+                                                    values);
   }
 
   // Transpose of fe_to_dg(), for the restriction of a residual
@@ -6608,12 +6582,9 @@ private:
   dg_to_fe_transpose(VectorizedArray<Number> * values) const
   {
     if(fe_basis_change)
-      dealii::internal::FEEvaluationImplBasisChange<
-        dealii::internal::evaluate_evenodd,
-        dealii::internal::EvaluatorQuantity::value,
-        dim,
-        nn,
-        nn>::do_backward(1, fe_basis_shape_info.data[0].shape_values_eo, false, values, values);
+      Helper::basis_change_backward<dim, nn, Number>(fe_basis_shape_info.data[0].shape_values_eo,
+                                                     values,
+                                                     values);
   }
 
   template<int nn, int n_points_1d>
@@ -6623,10 +6594,13 @@ private:
                    VectorizedArray<Number> *                 out) const
   {
     static_assert(nn > 1, "Degree 0 not supported");
-    constexpr unsigned int          dofs_per_plane = nn * nn;
-    constexpr unsigned int          n_points_2d    = n_points_1d * n_points_1d;
-    VectorizedArray<Number>         cell_data[dofs_per_plane];
-    const Number * DEAL_II_RESTRICT shape_data = shape_info.data[0].shape_values_eo.data();
+    constexpr unsigned int  dofs_per_plane = nn * nn;
+    constexpr unsigned int  n_points_2d    = n_points_1d * n_points_1d;
+    VectorizedArray<Number> cell_data[dofs_per_plane];
+    // local copy of the shape data, see Helper::LocalShapeData
+    const Helper::LocalShapeData<nn *((n_points_1d + 1) / 2), Number> local_shape(
+      shape_info.data[0].shape_values_eo);
+    const Number * shape_data = local_shape.data;
 
     // the values in the collocated basis are the ones in the quadrature
     // points
@@ -6700,7 +6674,10 @@ private:
     constexpr unsigned int  n_points_2d    = n_points_1d * n_points_1d;
     VectorizedArray<Number> cell_data[n_points_2d];
 
-    const Number * DEAL_II_RESTRICT shape_data = shape_info.data[0].shape_values_eo.data();
+    // local copy of the shape data, see Helper::LocalShapeData
+    const Helper::LocalShapeData<nn *((n_points_1d + 1) / 2), Number> local_shape(
+      shape_info.data[0].shape_values_eo);
+    const Number * shape_data = local_shape.data;
     if constexpr(nn == n_points_1d)
       if(collocated)
       {
@@ -6787,7 +6764,11 @@ private:
     constexpr unsigned int  dofs_per_plane = nn * nn;
     VectorizedArray<Number> data_cell[dofs_per_face];
 
-    const Number * DEAL_II_RESTRICT shape_data = shape_info.data[0].shape_data_on_face[side].data();
+    // local copy of the values and derivatives on the face, see
+    // Helper::LocalShapeData
+    const Helper::LocalShapeData<2 * nn, Number> local_shape(
+      shape_info.data[0].shape_data_on_face[side]);
+    const Number * shape_data = local_shape.data;
 
     for(unsigned int i2 = 0; i2 < (dim > 2 ? nn : 1); ++i2)
     {
@@ -7388,12 +7369,9 @@ private:
         compute_face<degree, true>(shape_data, solution, cell, f, quad_values, out_values);
 
     if(!collocated)
-      dealii::internal::FEEvaluationImplBasisChange<
-        dealii::internal::evaluate_evenodd,
-        dealii::internal::EvaluatorQuantity::value,
-        dim,
-        degree + 1,
-        n_q_points_1d>::do_backward(1, shape_data.shape_values_eo, false, out_values, out_values);
+      Helper::basis_change_backward<dim, degree + 1, Number>(shape_data.shape_values_eo,
+                                                             out_values,
+                                                             out_values);
     vectorized_load_and_transpose(dofs_per_cell,
                                   rhs.begin(),
                                   dof_indices[cell].data(),
@@ -7481,8 +7459,10 @@ private:
   void
   integrate_cell_in_place(VectorizedArray<Number> * values) const
   {
-    constexpr unsigned int          n_points_2d = nn * nn;
-    const Number * DEAL_II_RESTRICT shape_data = shape_info.data[0].shape_values_eo.data();
+    const Helper::LocalShapeData<nn *((nn + 1) / 2), Number> local_shape(
+      shape_info.data[0].shape_values_eo);
+    const Number *         shape_data  = local_shape.data;
+    constexpr unsigned int n_points_2d = nn * nn;
     if(collocated)
       return;
     if constexpr(dim == 3)
@@ -7750,12 +7730,15 @@ private:
                       const VectorizedArray<Number> * in,
                       VectorizedArray<Number> *       out) const
   {
-    constexpr unsigned int          nn            = degree + 1;
-    constexpr unsigned int          n_q_points_1d = degree + 1;
-    constexpr unsigned int          n_points      = Utilities::pow(n_q_points_1d, dim);
-    constexpr unsigned int          n_points_2d   = n_q_points_1d * n_q_points_1d;
-    const auto &                    shape_data    = shape_info.data[0];
-    const Number * DEAL_II_RESTRICT shape         = shape_data.shape_values_eo.data();
+    constexpr unsigned int nn            = degree + 1;
+    constexpr unsigned int n_q_points_1d = degree + 1;
+    constexpr unsigned int n_points      = Utilities::pow(n_q_points_1d, dim);
+    constexpr unsigned int n_points_2d   = n_q_points_1d * n_q_points_1d;
+    const auto &           shape_data    = shape_info.data[0];
+    // local copy of the shape data, see Helper::LocalShapeData
+    const Helper::LocalShapeData<nn *((n_q_points_1d + 1) / 2), Number> local_shape(
+      shape_data.shape_values_eo);
+    const Number * shape = local_shape.data;
 
     // interpolate to the quadrature points as in read_cell_values()
     VectorizedArray<Number> quad_values[n_points], out_values[n_points];
@@ -8052,20 +8035,25 @@ private:
     constexpr int           dofs_per_face = Utilities::pow(nn, dim - 1);
     const Number            factor_lapl   = this->factor_laplace;
 
+    // local copies of the shape data, see Helper::LocalShapeData
+    const Helper::LocalShapeData<n_q_points_1d *((n_q_points_1d + 1) / 2), Number> local_grad(
+      shape_data.shape_gradients_collocation_eo);
+    const Helper::LocalShapeData<nn *((n_q_points_1d + 1) / 2), Number> local_values(
+      shape_data.shape_values_eo);
     internal::EvaluatorTensorProduct<internal::evaluate_evenodd,
                                      dim - 1,
                                      n_q_points_1d,
                                      n_q_points_1d,
                                      VectorizedArray<Number>,
                                      Number>
-      eval_g({}, shape_data.shape_gradients_collocation_eo.data(), {});
+      eval_g(nullptr, local_grad.data, nullptr);
     internal::EvaluatorTensorProduct<internal::evaluate_evenodd,
                                      dim - 1,
                                      nn,
                                      n_q_points_1d,
                                      VectorizedArray<Number>,
                                      Number>
-      eval(shape_data.shape_values_eo.data(), {}, {});
+      eval(local_values.data, nullptr, nullptr);
 
     const unsigned int      face_direction  = f / 2;
     constexpr unsigned int  n_q_points_face = Utilities::pow(n_q_points_1d, dim - 1);
