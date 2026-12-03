@@ -858,17 +858,11 @@ private:
     constexpr bool has_first_product         = !std::is_same_v<FirstProduct, std::nullptr_t>;
     using VectorizedArrayType                = dealii::VectorizedArray<Number>;
     constexpr unsigned int n_lanes           = VectorizedArrayType::size();
-    const unsigned int     n_dofs            = matrix->n_dofs_per_cell();
     const bool             fourth_kind       = data.polynomial_type != PolynomialType::first_kind;
     const double           rho               = data.max_eigenvalue;
     const Number           factor_first_step = fourth_kind ? 4. / (3. * rho) : 1. / theta;
-    if(block_buffer.size() < 3 * n_dofs)
-      block_buffer.resize_fast(3 * n_dofs);
-    VectorizedArrayType *             residual = block_buffer.data();
-    VectorizedArrayType *             sol      = block_buffer.data() + n_dofs;
-    std::array<unsigned int, n_lanes> offsets;
-    for(unsigned int i = 0; i < n_lanes; ++i)
-      offsets[i] = i * n_dofs;
+    if(block_buffer.size() < 3 * matrix->n_dofs_per_cell())
+      block_buffer.resize_fast(3 * matrix->n_dofs_per_cell());
     const Number *     rhs_ptr      = rhs.begin();
     const unsigned int n_batches    = matrix->n_cell_batches();
     double             residual_sqr = 0;
@@ -881,6 +875,9 @@ private:
       Number *       new_solution = solution_old.begin();
       residual_sqr                = 0;
       const auto cell_function    = [&](const unsigned int cell, VectorizedArrayType * matvec) {
+        const unsigned int    n_dofs   = matrix->n_dofs_per_cell();
+        VectorizedArrayType * residual = block_buffer.data();
+        VectorizedArrayType * sol      = block_buffer.data() + n_dofs;
         matrix->read_cell_dofs(cell, rhs_ptr, residual);
         VectorizedArrayType sum = VectorizedArrayType();
         for(unsigned int i = 0; i < n_dofs; ++i)
@@ -901,6 +898,9 @@ private:
               residual_sqr += sum[v];
         }
         matrix->apply_block_inverse_cell(cell, residual);
+        std::array<unsigned int, n_lanes> offsets;
+        for(unsigned int i = 0; i < n_lanes; ++i)
+          offsets[i] = i * n_dofs;
         dealii::vectorized_transpose_and_store(false, n_dofs, residual, offsets.data(), &sol[0][0]);
         const std::array<unsigned int, n_lanes> cell_indices = matrix->get_dof_indices()[cell];
         bool                                    contiguous   = true;
@@ -974,10 +974,12 @@ private:
     double residual_norm = 0;
     if(zero_initial_guess)
     {
+      VectorizedArrayType * residual = block_buffer.data();
       for(unsigned int cell = 0; cell < n_batches; ++cell)
       {
         matrix->read_cell_dofs(cell, rhs_ptr, residual);
         matrix->apply_block_inverse_cell(cell, residual);
+        const unsigned int n_dofs = matrix->n_dofs_per_cell();
         for(unsigned int i = 0; i < n_dofs; ++i)
           residual[i] *= factor_first_step;
         matrix->write_cell_dofs(cell, residual, solution.begin());
