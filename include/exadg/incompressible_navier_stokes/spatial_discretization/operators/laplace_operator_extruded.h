@@ -7612,9 +7612,14 @@ private:
 
   // Block-Jacobi update of vmult_scratch_with_block_update() on the cell
   // batch 'cell' with the product A src on its cells in 'product' (layout
-  // of read_cell_dofs()): pass the product to 'after_loop', in one range if
-  // the cells of the batch are contiguous, and then add factor * P^{-1}
-  // (rhs - A src) on the cells into block.target
+  // of read_cell_dofs()). As the blocks are the cells, the block inverse can
+  // be applied before the ranges are passed on: if 'after_loop' provides
+  // apply_preconditioned() (see PreconditionChebyshevScratch::
+  // BlockPointUpdate), it gets factor * P^{-1} (rhs - A src) on the cells
+  // and completes the update in one pass. Otherwise, the product is passed
+  // to 'after_loop' and factor * P^{-1} (rhs - A src) is added into
+  // block.target afterwards. The ranges are passed in one call if the cells
+  // of the batch are contiguous.
   template<typename AfterLoop>
   void
   update_cell_block(const unsigned int              cell,
@@ -7622,6 +7627,11 @@ private:
                     const AfterLoop &               after_loop,
                     const BlockUpdate &             block) const
   {
+    constexpr bool fused = requires(const AfterLoop & f, const Number * values)
+    {
+      f.apply_preconditioned(0u, 0u, values);
+    };
+
     // local copies of the sizes and indices, which are not re-loaded after
     // the stores through the vector pointers
     const unsigned int                      n_dofs     = n_dofs_per_cell();
@@ -7632,38 +7642,71 @@ private:
       contiguous = indices[v] == indices[0] + v * n_dofs;
     if(cell_block_buffer.size() < 2 * n_dofs)
       cell_block_buffer.resize_fast(2 * n_dofs);
-    VectorizedArray<Number> * residual = cell_block_buffer.data();
-    Number *                  lanes    = &cell_block_buffer[n_dofs][0];
+    VectorizedArray<Number> *         residual = cell_block_buffer.data();
+    Number *                          lanes    = &cell_block_buffer[n_dofs][0];
+    std::array<unsigned int, n_lanes> offsets;
+    for(unsigned int v = 0; v < n_lanes; ++v)
+      offsets[v] = v * n_dofs;
 
+    // r = rhs - A src on the cells
     read_cell_dofs(cell, block.rhs.begin(), residual);
     for(unsigned int i = 0; i < n_dofs; ++i)
       residual[i] -= product[i];
 
-    // the product of each lane contiguously for 'after_loop'
-    std::array<unsigned int, n_lanes> offsets;
-    for(unsigned int v = 0; v < n_lanes; ++v)
-      offsets[v] = v * n_dofs;
-    vectorized_transpose_and_store(false, n_dofs, product, offsets.data(), lanes);
-    if(contiguous)
-      after_loop(indices[0], indices[0] + n_lanes * n_dofs, lanes);
+    if constexpr(fused)
+    {
+      // squares of the residual on the active lanes; the others hold the
+      // data of the first lane, see read_cell_dofs()
+      if(after_loop.compute_norm())
+      {
+        VectorizedArray<Number> sum = VectorizedArray<Number>();
+        for(unsigned int i = 0; i < n_dofs; ++i)
+          sum += residual[i] * residual[i];
+        double result = 0;
+        for(unsigned int v = 0; v < n_active; ++v)
+          result += sum[v];
+        after_loop.add_residual_sqr(result);
+      }
+    }
     else
-      for(unsigned int v = 0; v < n_active; ++v)
-        after_loop(indices[v], indices[v] + n_dofs, lanes + v * n_dofs);
+    {
+      // the product of each lane contiguously for 'after_loop'
+      vectorized_transpose_and_store(false, n_dofs, product, offsets.data(), lanes);
+      if(contiguous)
+        after_loop(indices[0], indices[0] + n_lanes * n_dofs, lanes);
+      else
+        for(unsigned int v = 0; v < n_active; ++v)
+          after_loop(indices[v], indices[v] + n_dofs, lanes + v * n_dofs);
+    }
 
+    // factor * P^{-1} r
     apply_block_inverse_cell(cell, residual);
     const VectorizedArray<Number> factor = block.factor;
     for(unsigned int i = 0; i < n_dofs; ++i)
       residual[i] *= factor;
-    Number * target = block.target.begin();
-    if(n_active == n_lanes)
-      vectorized_transpose_and_store(true, n_dofs, residual, indices.data(), target);
+
+    if constexpr(fused)
+    {
+      vectorized_transpose_and_store(false, n_dofs, residual, offsets.data(), lanes);
+      if(contiguous)
+        after_loop.apply_preconditioned(indices[0], indices[0] + n_lanes * n_dofs, lanes);
+      else
+        for(unsigned int v = 0; v < n_active; ++v)
+          after_loop.apply_preconditioned(indices[v], indices[v] + n_dofs, lanes + v * n_dofs);
+    }
     else
-      for(unsigned int v = 0; v < n_active; ++v)
-        for(unsigned int i = 0; i < n_dofs; ++i)
-          target[indices[v] + i] += residual[i][v];
+    {
+      Number * target = block.target.begin();
+      if(n_active == n_lanes)
+        vectorized_transpose_and_store(true, n_dofs, residual, indices.data(), target);
+      else
+        for(unsigned int v = 0; v < n_active; ++v)
+          for(unsigned int i = 0; i < n_dofs; ++i)
+            target[indices[v] + i] += residual[i][v];
+    }
   }
 
-  // cell values of the residual and the product in the lanes in
+  // cell values of the residual and the values passed on in the lanes in
   // update_cell_block()
   mutable AlignedVector<VectorizedArray<Number>> cell_block_buffer;
 

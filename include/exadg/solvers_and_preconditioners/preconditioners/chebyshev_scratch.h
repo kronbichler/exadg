@@ -753,11 +753,42 @@ private:
   };
 
   // The function 'after_loop' with the embedded block inverse, see
-  // block_point_update(), with the flags checked for each range
+  // block_point_update(), with the flags checked for each range.
+  //
+  // Operators whose blocks are complete when a range is passed on, like the
+  // cells of LaplaceOperatorDG, may instead apply the block inverse first
+  // and call apply_preconditioned() with f_2 P^{-1} r^n, which completes
+  // the new iterate in one pass, adding the squares of the residual with
+  // add_residual_sqr() if compute_norm() is set. This requires that the
+  // operator does not need the residual after the loop.
   struct BlockPointUpdate
   {
     const BlockUpdateData & data;
     double &                residual_sqr;
+
+    bool
+    compute_norm() const
+    {
+      return data.compute_norm;
+    }
+
+    void
+    add_residual_sqr(const double value) const
+    {
+      residual_sqr += value;
+    }
+
+    void
+    apply_preconditioned(const unsigned int begin,
+                         const unsigned int end,
+                         const Number *     preconditioned) const
+    {
+      Assert(data.residual_flags == nullptr, dealii::ExcNotImplemented());
+      if(data.first_update)
+        block_fused_update<true>(begin, end, preconditioned, data);
+      else
+        block_fused_update<false>(begin, end, preconditioned, data);
+    }
 
     void
     operator()(const unsigned int begin, const unsigned int end, const Number * matvec) const
@@ -1303,6 +1334,45 @@ private:
       return sum.sum();
     else
       return Number();
+  }
+
+  // Part of apply_block() on the range [begin, end) for operators that
+  // apply the block inverse before passing the range on, see
+  // BlockPointUpdate: x^{n+1} = (1 + f_1) x^n - f_1 x^{n-1} + u with
+  // u = f_2 P^{-1} r^n in 'preconditioned' (from entry 'begin'), stored over
+  // x^{n-1} in data.new_solution (not read in the first update)
+  template<bool first_update>
+  static void
+  block_fused_update(const unsigned int      begin,
+                     const unsigned int      end,
+                     const Number *          preconditioned,
+                     const BlockUpdateData & data)
+  {
+    using VectorizedArrayType             = dealii::VectorizedArray<Number>;
+    constexpr unsigned int n_lanes        = VectorizedArrayType::size();
+    const Number           factor1        = data.factor1;
+    const Number           factor1_plus_1 = 1. + factor1;
+    const Number *         solution       = data.solution;
+    Number *               new_solution   = data.new_solution;
+    const unsigned int     end_regular    = begin + (end - begin) / n_lanes * n_lanes;
+    for(unsigned int i = begin; i < end_regular; i += n_lanes)
+    {
+      VectorizedArrayType x, u;
+      x.load(solution + i);
+      u.load(preconditioned + (i - begin));
+      if constexpr(first_update)
+        (factor1_plus_1 * x + u).store(new_solution + i);
+      else
+      {
+        VectorizedArrayType x_old;
+        x_old.load(new_solution + i);
+        (factor1_plus_1 * x - factor1 * x_old + u).store(new_solution + i);
+      }
+    }
+    for(unsigned int i = end_regular; i < end; ++i)
+      new_solution[i] = first_update ? factor1_plus_1 * solution[i] + preconditioned[i - begin] :
+                                       factor1_plus_1 * solution[i] - factor1 * new_solution[i] +
+                                         preconditioned[i - begin];
   }
 
   // Part of apply_block() on the range [begin, end) with A x^n in matvec
