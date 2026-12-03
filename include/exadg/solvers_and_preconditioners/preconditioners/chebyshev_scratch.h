@@ -27,6 +27,7 @@
 #include <deal.II/lac/diagonal_matrix.h>
 #include <deal.II/lac/la_parallel_vector.h>
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -78,22 +79,6 @@ struct has_vmult_scratch_with_before_loop<
 {
 };
 
-// Detect operators that provide a block-Jacobi preconditioner applied cell
-// batch by cell batch, see LaplaceOperatorDG::apply_block_inverse_cell()
-template<typename OperatorType, typename = void>
-struct has_cell_block_inverse : std::false_type
-{
-};
-
-template<typename OperatorType>
-struct has_cell_block_inverse<
-  OperatorType,
-  std::void_t<decltype(std::declval<const OperatorType &>().apply_block_inverse_cell(
-    0u,
-    std::declval<dealii::VectorizedArray<typename OperatorType::VectorType::value_type> *>()))>>
-  : std::true_type
-{
-};
 // Detect operators with a block-Jacobi preconditioner embedded in the cell
 // loop of vmult_scratch(), see
 // LaplaceOperatorFE::vmult_scratch_with_block_update()
@@ -264,6 +249,32 @@ enum class ChebyshevPolynomialType
 
 
 
+namespace internal
+{
+// Call f(std::bool_constant<flags>()...) with the runtime values of 'flags'
+// as compile-time constants
+template<typename F>
+decltype(auto)
+with_constants(const F & f)
+{
+  return f();
+}
+
+template<typename F, typename... Flags>
+decltype(auto)
+with_constants(const F & f, const bool flag, const Flags... flags)
+{
+  if(flag)
+    return with_constants([&](auto... constants) { return f(std::true_type(), constants...); },
+                          flags...);
+  else
+    return with_constants([&](auto... constants) { return f(std::false_type(), constants...); },
+                          flags...);
+}
+} // namespace internal
+
+
+
 /**
  * Chebyshev iteration with a point-Jacobi preconditioner and a polynomial
  * of the kind given by ChebyshevPolynomialType, with the same coefficients
@@ -281,6 +292,12 @@ enum class ChebyshevPolynomialType
  * ago, which is read at the same position, so the iteration only needs two
  * vectors and avoids the global temporary vector holding the result of the
  * matrix-vector product.
+ *
+ * With a block-Jacobi preconditioner (AdditionalData::
+ * use_embedded_block_inverse), the update is split between 'after_loop',
+ * which computes the part of the new iterate without the preconditioned
+ * residual, and the operator, which adds the preconditioned residual on
+ * each block once the product is complete there.
  */
 template<typename OperatorType>
 class PreconditionChebyshevScratch
@@ -315,17 +332,6 @@ public:
     // number of matrix-vector products and preconditioner applications
     unsigned int degree = 1;
 
-    // Use the block-Jacobi preconditioner of the operator applied cell by
-    // cell instead of the diagonal: the operator provides
-    // vmult_cellwise(src, cell_function(cell, values)), handing over the
-    // matrix-vector product of each cell batch, read_cell_dofs(),
-    // write_cell_dofs(), apply_block_inverse_cell(), n_cell_batches(),
-    // n_active_lanes() and n_dofs_per_cell(), see LaplaceOperatorDG. Then,
-    // 'preconditioner' and 'preconditioner_bf16' are not used, the optimized
-    // fourth kind is not available, and step_with_first_product() passes a
-    // cell function instead of 'after_loop'.
-    bool use_cell_block_inverse = false;
-
     // If set, a preconditioner dst = P^{-1} src applied on whole vectors,
     // used with the plain vector-based Chebyshev iteration with the
     // operator's vmult(): a basic variant for assessing preconditioners,
@@ -334,15 +340,18 @@ public:
     std::function<void(VectorType &, const VectorType &)> global_preconditioner;
 
     // Use the block-Jacobi preconditioner embedded in the cell loop of the
-    // operator, with blocks spanning several cells: the operator provides
-    // vmult_scratch_with_block_update(src, after_loop, rhs, residual,
-    // target, factor), which adds factor * P^{-1} (rhs - A src) into target
-    // as soon as the result is complete on a block,
-    // get_block_residual_chunks(), and apply_block_inverse_vectorized(dst,
-    // src), see LaplaceOperatorFE. The update in 'after_loop' then stores
-    // the part of the new iterate without the preconditioned residual, and
-    // the residual for the chunks the operator needs after the loop. Not
-    // available with the optimized fourth kind or step_with_first_product().
+    // operator: the operator provides
+    //   vmult_scratch_with_block_update(src, after_loop, rhs, residual,
+    //                                   target, factor),
+    // which passes the product to 'after_loop' like vmult_scratch() and adds
+    // factor * P^{-1} (rhs - A src) into target on each block once the
+    // product is complete there, get_block_residual_chunks(), and
+    // apply_block_inverse_vectorized(dst, src) on whole vectors, see
+    // LaplaceOperatorFE (cells or patches) and LaplaceOperatorDG. The update
+    // in 'after_loop' then stores the part of the new iterate without the
+    // preconditioned residual, and the residual for the chunks the operator
+    // needs after the loop. Then, 'preconditioner' and 'preconditioner_bf16'
+    // are not used and the optimized fourth kind is not available.
     bool use_embedded_block_inverse = false;
   };
 
@@ -354,17 +363,30 @@ public:
     // available for float
     constexpr bool is_float = std::is_same_v<Number, float>;
     AssertThrow(additional_data.preconditioner.get() != nullptr || is_float ||
-                  additional_data.use_cell_block_inverse || additional_data.global_preconditioner ||
+                  additional_data.global_preconditioner ||
                   additional_data.use_embedded_block_inverse,
                 dealii::ExcMessage("Chebyshev iteration needs a preconditioner"));
+    global_residual.reinit(0);
+    global_update.reinit(0);
+    store_block_residual = false;
     if(additional_data.use_embedded_block_inverse)
     {
-      AssertThrow(internal::has_block_update<OperatorType>::value,
-                  dealii::ExcMessage("The operator does not provide an embedded block inverse"));
-      AssertThrow(additional_data.polynomial_type != PolynomialType::fourth_kind_optimized,
-                  dealii::ExcNotImplemented(
-                    "Optimized fourth kind with the embedded block inverse"));
-      matrix.initialize_dof_vector(global_residual);
+      if constexpr(internal::has_block_update<OperatorType>::value)
+      {
+        AssertThrow(additional_data.polynomial_type != PolynomialType::fourth_kind_optimized,
+                    dealii::ExcNotImplemented(
+                      "Optimized fourth kind with the embedded block inverse"));
+        // the residual vector is only needed if the operator reads it after
+        // the loop
+        const std::vector<unsigned char> & flags = matrix.get_block_residual_chunks();
+        store_block_residual =
+          std::any_of(flags.begin(), flags.end(), [](const unsigned char f) { return f != 0; });
+        if(store_block_residual)
+          matrix.initialize_dof_vector(global_residual);
+      }
+      else
+        AssertThrow(false,
+                    dealii::ExcMessage("The operator does not provide an embedded block inverse"));
     }
     if(additional_data.global_preconditioner)
     {
@@ -373,14 +395,6 @@ public:
                     "Optimized fourth kind with the global preconditioner"));
       matrix.initialize_dof_vector(global_residual);
       matrix.initialize_dof_vector(global_update);
-    }
-    if(additional_data.use_cell_block_inverse)
-    {
-      AssertThrow(internal::has_cell_block_inverse<OperatorType>::value,
-                  dealii::ExcMessage("The operator does not provide a cell-wise block inverse"));
-      AssertThrow(additional_data.polynomial_type != PolynomialType::fourth_kind_optimized,
-                  dealii::ExcNotImplemented(
-                    "Optimized fourth kind with the cell-wise block inverse"));
     }
     // solution_old may hold the source vector of the last product, which
     // other processes may still read
@@ -437,7 +451,7 @@ public:
   // The weights beta_1, ..., beta_degree of the optimized fourth-kind
   // Chebyshev smoother of the given degree (Lottes 2023, Table in PETSc's
   // src/ksp/ksp/impls/cheby/betas.c)
-  static std::vector<double>
+  static const std::vector<double> &
   get_optimized_fourth_kind_weights(const unsigned int degree)
   {
     static const std::vector<std::vector<double>> weights = {
@@ -532,15 +546,17 @@ public:
   }
 
   // Variant of step() where the matrix-vector product of the first
-  // iteration is computed by 'first_product(after_loop)' instead of
-  // matrix.vmult_scratch(solution, after_loop), e.g. to modify solution
-  // within the product before its entries are read. The function must call
-  // 'after_loop' like vmult_scratch() and leave the final content of the
-  // entries of solution passed to 'after_loop', which is the initial guess
-  // of the iteration. With 'use_cell_block_inverse', the function is
-  // called with the cell function of vmult_cellwise() instead, i.e.,
-  // 'first_product(cell_function)', and must hand over the product of each
-  // cell batch to it like vmult_cellwise().
+  // iteration is computed by 'first_product' instead of the operator's
+  // product, e.g. to modify solution within the product before its entries
+  // are read. The function is called with the arguments of the product
+  // after the source vector, i.e.,
+  //   first_product(after_loop)
+  // in place of matrix.vmult_scratch(solution, after_loop), and
+  //   first_product(after_loop, rhs, residual, target, factor)
+  // in place of matrix.vmult_scratch_with_block_update(solution, ...) with
+  // 'use_embedded_block_inverse'. It must behave like the respective
+  // product and leave the final content of the entries of solution passed
+  // to 'after_loop', which is the initial guess of the iteration.
   template<typename FirstProduct>
   void
   step_with_first_product(VectorType &         solution,
@@ -562,6 +578,20 @@ public:
   AdditionalData data;
 
 private:
+  // One matrix-vector product and update of the iteration, see run(): with
+  // index 0 the first iteration with nonzero initial guess, otherwise the
+  // update to x^{index+1}. In the first update, i.e., the first iteration
+  // with nonzero initial guess (factor1 = 0) or the second iteration with
+  // zero initial guess (x^0 = 0), the previous iterate x^{n-1} is not read.
+  struct Step
+  {
+    unsigned int index;
+    bool         first_update;
+    bool         compute_norm;
+    Number       factor1;
+    Number       factor2;
+  };
+
   // How the vector update accumulates the weighted updates of the optimized
   // fourth-kind iteration, see update()
   struct Accumulation
@@ -570,6 +600,104 @@ private:
     bool   read           = false;
     Number scale_solution = 0;
     Number beta_minus_1   = 0;
+  };
+
+  // Pointers, factors and flags of the update of the point-Jacobi
+  // iteration, see update()
+  struct PointUpdateData
+  {
+    bool                  first_update;
+    bool                  compute_norm;
+    Number                factor1;
+    Number                factor2;
+    const Number *        rhs;
+    const Number *        diagonal;
+    const std::uint16_t * diagonal_bf16;
+    const Number *        solution;
+    Number *              new_solution;
+    Accumulation          accumulation;
+    Number *              accumulated;
+  };
+
+  // The function 'after_loop' of the point-Jacobi iteration, see update().
+  // Only the format of the diagonal is a template argument, the other flags
+  // are checked for each range, so that the loop of the operator is only
+  // instantiated once per format.
+  template<bool use_bf16>
+  struct PointUpdate
+  {
+    const PointUpdateData & data;
+    double &                residual_sqr;
+
+    void
+    operator()(const unsigned int begin, const unsigned int end, const Number * matvec) const
+    {
+      residual_sqr += internal::with_constants(
+        [&](auto first, auto norm) {
+          constexpr bool first_update = decltype(first)::value;
+          constexpr bool compute_norm = decltype(norm)::value;
+          if(data.accumulation.mode == 0)
+            return update<first_update, compute_norm, use_bf16, 0>(begin, end, matvec, data);
+          else if(data.accumulation.mode == 1)
+            return update<first_update, compute_norm, use_bf16, 1>(begin, end, matvec, data);
+          else
+            return update<first_update, compute_norm, use_bf16, 2>(begin, end, matvec, data);
+        },
+        data.first_update,
+        data.compute_norm);
+    }
+  };
+
+  // The function 'before_loop' computing the first iteration with zero
+  // initial guess within the product of the second one, see first_step()
+  template<bool use_bf16>
+  struct FirstStep
+  {
+    const PointUpdateData & data;
+    Number                  factor;
+    Number *                solution;
+
+    void
+    operator()(const unsigned int begin, const unsigned int end) const
+    {
+      first_step<use_bf16>(begin, end, factor, data, solution);
+    }
+  };
+
+  // Pointers, factors and flags of the update with the embedded block
+  // inverse, see block_point_update()
+  struct BlockUpdateData
+  {
+    bool                  first_update;
+    bool                  compute_norm;
+    Number                factor1;
+    const Number *        rhs;
+    const Number *        solution;
+    Number *              new_solution;
+    Number *              residual;
+    const unsigned char * residual_flags;
+  };
+
+  // The function 'after_loop' with the embedded block inverse, see
+  // block_point_update(), with the flags checked for each range
+  struct BlockPointUpdate
+  {
+    const BlockUpdateData & data;
+    double &                residual_sqr;
+
+    void
+    operator()(const unsigned int begin, const unsigned int end, const Number * matvec) const
+    {
+      residual_sqr += internal::with_constants(
+        [&](auto first, auto norm) {
+          return block_point_update<decltype(first)::value, decltype(norm)::value>(begin,
+                                                                                   end,
+                                                                                   matvec,
+                                                                                   data);
+        },
+        data.first_update,
+        data.compute_norm);
+    }
   };
 
   template<typename FirstProduct = std::nullptr_t>
@@ -585,437 +713,260 @@ private:
       AssertThrow(!zero_initial_guess, dealii::ExcNotImplemented());
     if(data.use_embedded_block_inverse)
     {
-      if constexpr(has_first_product || !internal::has_block_update<OperatorType>::value)
-      {
-        AssertThrow(false, dealii::ExcNotImplemented());
-        return 0.;
-      }
-      else
-        return apply_embedded_block(zero_initial_guess, solution, rhs, compute_final_norm);
-    }
-    if(data.global_preconditioner)
-    {
-      if constexpr(has_first_product)
-      {
-        AssertThrow(false, dealii::ExcNotImplemented());
-        return 0.;
-      }
-      else
-        return apply_global(zero_initial_guess, solution, rhs, compute_final_norm);
-    }
-    if(data.use_cell_block_inverse)
-    {
-      if constexpr(!internal::has_cell_block_inverse<OperatorType>::value)
-      {
-        AssertThrow(false, dealii::ExcNotImplemented());
-        return 0.;
-      }
-      else
+      if constexpr(internal::has_block_update<OperatorType>::value)
         return apply_block(zero_initial_guess, solution, rhs, compute_final_norm, first_product);
+      else
+        AssertThrow(false, dealii::ExcNotImplemented());
     }
-    const Number * rhs_ptr = rhs.begin();
-    const Number * diagonal =
-      data.preconditioner ? data.preconditioner->get_vector().begin() : nullptr;
-    const std::uint16_t * diagonal_bf16 = data.preconditioner_bf16.data();
-    const unsigned int    n_owned       = solution.locally_owned_size();
-    const bool            use_bf16      = diagonal == nullptr;
-    AssertThrow(!use_bf16 || data.preconditioner_bf16.size() == n_owned,
-                dealii::ExcMessage("The BF16 diagonal has " +
-                                   std::to_string(data.preconditioner_bf16.size()) +
-                                   " entries, but the vector " + std::to_string(n_owned)));
-
-    // With a zero initial guess, the first iteration x^1 = 1/theta P^{-1} b
-    // does not need a matrix-vector product. If the operator supports it, we
-    // compute it on the fly in the matrix-vector product of the second
-    // iteration, which reads x^1, before each entry is read for the first
-    // time. This saves a separate pass through the vectors.
-    constexpr bool can_fuse_first_step =
-      internal::has_vmult_scratch_with_before_loop<OperatorType>::value;
-    const bool fuse_first_step =
-      can_fuse_first_step && zero_initial_guess && data.degree >= 2 && std::abs(delta) >= 1e-40;
-
-    // The fourth-kind iteration of Lottes (2023) with the vectors x, r, d,
-    //   d_0 = 4/(3 rho) P^{-1} r_0,  y_{i} = y_{i-1} + d_{i-1},
-    //   d_i = (2i-1)/(2i+3) d_{i-1} + (8i+4)/((2i+3) rho) P^{-1} (b - A y_i),
-    // is written as the same three-term recurrence on y as for the first
-    // kind, using d_{i-1} = y_i - y_{i-1}. With optimized weights, the result
-    // is x = x_0 + sum_i beta_i d_{i-1} = y_degree + sum_i (beta_i - 1)
-    // d_{i-1}, where the sum is accumulated in a separate vector.
-    const bool fourth_kind = data.polynomial_type != PolynomialType::first_kind;
-    const bool optimized   = data.polynomial_type == PolynomialType::fourth_kind_optimized;
-    const std::vector<double> betas =
-      optimized ? get_optimized_fourth_kind_weights(data.degree) : std::vector<double>();
-    const double rho = data.max_eigenvalue;
-    const Number factor_first_step =
-      fourth_kind ? 4. / (3. * rho) * ((optimized && data.degree == 1) ? betas[0] : 1.) :
-                    1. / theta;
-    const auto run_first_step = [&](const unsigned int begin, const unsigned int end) {
-      if constexpr(std::is_same_v<Number, float>)
-        if(use_bf16)
-        {
-          first_step<true>(
-            begin, end, factor_first_step, rhs_ptr, diagonal, diagonal_bf16, solution.begin());
-          return;
-        }
-      first_step<false>(
-        begin, end, factor_first_step, rhs_ptr, diagonal, diagonal_bf16, solution.begin());
-    };
-
-    // One iteration with the matrix-vector product, where the first update
-    // after a zero initial guess does not read the old solution. Returns the
-    // residual norm if requested.
-    const auto iterate = [&](const bool           first_update,
-                             const bool           compute_norm,
-                             const Number         factor1,
-                             const Number         factor2,
-                             const bool           with_first_step = false,
-                             const Accumulation & accumulation    = Accumulation()) {
-      const Number * solution_ptr = solution.begin();
-      Number *       new_solution = solution_old.begin();
-      Number *       accumulated  = accumulated_update.begin();
-      double         residual_sqr = 0;
-      const auto     product      = [&](auto first_tag, auto norm_tag, auto bf16_tag) {
-        const auto after_loop =
-          [&](const unsigned int begin, const unsigned int end, const Number * matvec) {
-            const auto run_update = [&](auto mode_tag) {
-              return update<decltype(first_tag)::value,
-                            decltype(norm_tag)::value,
-                            decltype(bf16_tag)::value,
-                            decltype(mode_tag)::value>(begin,
-                                                       end,
-                                                       factor1,
-                                                       factor2,
-                                                       matvec,
-                                                       rhs_ptr,
-                                                       diagonal,
-                                                       diagonal_bf16,
-                                                       solution_ptr,
-                                                       new_solution,
-                                                       accumulation,
-                                                       accumulated);
-            };
-            Number sum;
-            if(accumulation.mode == 0)
-              sum = run_update(std::integral_constant<int, 0>());
-            else if(accumulation.mode == 1)
-              sum = run_update(std::integral_constant<int, 1>());
-            else
-              sum = run_update(std::integral_constant<int, 2>());
-            if constexpr(decltype(norm_tag)::value)
-              residual_sqr += sum;
-          };
-        // the first iteration with nonzero initial guess, computed by the
-        // given function
-        if constexpr(has_first_product)
-        {
-          if constexpr(decltype(first_tag)::value)
-          {
-            (*first_product)(after_loop);
-            return;
-          }
-        }
-        if constexpr(can_fuse_first_step && decltype(first_tag)::value)
-          if(with_first_step)
-          {
-            matrix->vmult_scratch(
-              solution,
-              [&](const unsigned int begin, const unsigned int end) {
-                first_step<decltype(bf16_tag)::value>(begin,
-                                                      end,
-                                                      factor_first_step,
-                                                      rhs_ptr,
-                                                      diagonal,
-                                                      diagonal_bf16,
-                                                      solution.begin());
-              },
-              after_loop);
-            return;
-          }
-        matrix->vmult_scratch(solution, after_loop);
-      };
-      const auto run = [&](auto first_tag, auto norm_tag) {
-        if constexpr(std::is_same_v<Number, float>)
-          if(use_bf16)
-          {
-            product(first_tag, norm_tag, std::true_type());
-            return;
-          }
-        product(first_tag, norm_tag, std::false_type());
-      };
-      if(first_update)
-      {
-        if(compute_norm)
-          run(std::true_type(), std::true_type());
-        else
-          run(std::true_type(), std::false_type());
-      }
+    else if(data.global_preconditioner)
+    {
+      if constexpr(!has_first_product)
+        return apply_global(zero_initial_guess, solution, rhs, compute_final_norm);
       else
-      {
-        if(compute_norm)
-          run(std::false_type(), std::true_type());
-        else
-          run(std::false_type(), std::false_type());
-      }
+        AssertThrow(false, dealii::ExcNotImplemented());
+    }
+    else
+      return apply_point(zero_initial_guess, solution, rhs, compute_final_norm, first_product);
+    return 0.;
+  }
 
-      solution.swap(solution_old);
-      if(compute_norm)
-        return std::sqrt(
-          dealii::Utilities::MPI::sum(residual_sqr, solution.get_mpi_communicator()));
-      else
-        return 0.;
-    };
+  // Factor f_0 of the first iteration x^1 = x^0 + f_0 P^{-1} (b - A x^0)
+  Number
+  first_step_factor() const
+  {
+    if(data.polynomial_type == PolynomialType::first_kind)
+      return 1. / theta;
+    const double factor = 4. / (3. * data.max_eigenvalue);
+    if(data.polynomial_type == PolynomialType::fourth_kind_optimized && data.degree == 1)
+      return factor * get_optimized_fourth_kind_weights(1)[0];
+    return factor;
+  }
 
-    // first iteration: x^1 = x^0 + 1/theta * P^{-1} (b - A x^0)
-    double residual_norm = 0;
+  // The Chebyshev iteration of the given degree: the first iteration
+  // x^1 = x^0 + f_0 P^{-1} (b - A x^0) by 'first_step(f_0)' with zero
+  // initial guess and by 'iterate(step)' otherwise, followed by the steps
+  // x^{n+1} = x^n + f_1 (x^n - x^{n-1}) + f_2 P^{-1} (b - A x^n) by
+  // 'iterate(step)', which returns the residual norm if step.compute_norm
+  // is set. Returns the norm of the residual before the last update of the
+  // solution if compute_final_norm is set.
+  //
+  // The fourth-kind iteration of Lottes (2023) with the vectors x, r, d,
+  //   d_0 = 4/(3 rho) P^{-1} r_0,  y_{i} = y_{i-1} + d_{i-1},
+  //   d_i = (2i-1)/(2i+3) d_{i-1} + (8i+4)/((2i+3) rho) P^{-1} (b - A y_i),
+  // is written as the same three-term recurrence on y as for the first
+  // kind, using d_{i-1} = y_i - y_{i-1}.
+  template<typename FirstStepFunction, typename IterateFunction>
+  double
+  run(const bool                zero_initial_guess,
+      const bool                compute_final_norm,
+      const VectorType &        rhs,
+      const FirstStepFunction & first_step,
+      const IterateFunction &   iterate) const
+  {
+    const Number first_factor  = first_step_factor();
+    double       residual_norm = 0;
     if(zero_initial_guess)
     {
-      if(!fuse_first_step)
-        run_first_step(0, n_owned);
+      first_step(first_factor);
       if(compute_final_norm && data.degree < 2)
         residual_norm = rhs.l2_norm();
     }
     else
-    {
-      // with optimized weights, start the accumulation of (beta_1 - 1) d_0
-      Accumulation accumulation;
-      if(optimized && data.degree >= 2)
-      {
-        accumulation.mode         = 1;
-        accumulation.beta_minus_1 = betas[0] - 1.;
-      }
-      residual_norm = iterate(
-        true, compute_final_norm && data.degree < 2, 0., factor_first_step, false, accumulation);
-    }
+      residual_norm =
+        iterate(Step{0, true, compute_final_norm && data.degree < 2, 0, first_factor});
 
     // if delta is zero, we do not need to iterate because the updates will
     // be zero
     if(data.degree < 2 || std::abs(delta) < 1e-40)
       return residual_norm;
 
-    double       rhok  = delta / theta;
-    const double sigma = theta / delta;
+    const bool   fourth_kind = data.polynomial_type != PolynomialType::first_kind;
+    const double rho         = data.max_eigenvalue;
+    double       rhok        = delta / theta;
+    const double sigma       = theta / delta;
     for(unsigned int k = 0; k < data.degree - 1; ++k)
     {
-      Number factor1, factor2;
+      Step step{
+        k + 1, zero_initial_guess && k == 0, compute_final_norm && k + 2 == data.degree, 0, 0};
       if(fourth_kind)
       {
-        factor1 = (2. * k + 1.) / (2. * k + 5.);
-        factor2 = (8. * k + 12.) / ((2. * k + 5.) * rho);
+        step.factor1 = (2. * k + 1.) / (2. * k + 5.);
+        step.factor2 = (8. * k + 12.) / ((2. * k + 5.) * rho);
       }
       else
       {
         const double rhokp = 1. / (2. * sigma - rhok);
-        factor1            = rhokp * rhok;
-        factor2            = 2. * rhokp / delta;
+        step.factor1       = rhokp * rhok;
+        step.factor2       = 2. * rhokp / delta;
         rhok               = rhokp;
       }
-
-      // with optimized weights, add (beta_{k+2} - 1) d_{k+1} to the
-      // accumulated updates, which start from (beta_1 - 1) d_0 = (beta_1 - 1)
-      // y_1 after the first step with zero initial guess, and write the
-      // final result in the last iteration
-      Accumulation accumulation;
-      if(optimized)
-      {
-        accumulation.mode         = k + 2 == data.degree ? 2 : 1;
-        accumulation.beta_minus_1 = betas[k + 1] - 1.;
-        if(k == 0 && zero_initial_guess)
-          accumulation.scale_solution = betas[0] - 1.;
-        else
-          accumulation.read = true;
-      }
-
-      residual_norm = iterate(zero_initial_guess && k == 0,
-                              compute_final_norm && k + 2 == data.degree,
-                              factor1,
-                              factor2,
-                              fuse_first_step && k == 0,
-                              accumulation);
+      residual_norm = iterate(step);
     }
-
     return residual_norm;
   }
 
-  // Variant of apply() with the block-Jacobi preconditioner of the operator
-  // applied cell batch by cell batch: In each iteration, the operator hands
-  // the matrix-vector product of a cell batch to the update, which computes
-  // the residual on the cells, applies the inverse of the cell blocks, and
-  // writes x^{n+1} = x^n + f_1 (x^n - x^{n-1}) + f_2 P^{-1} (b - A x^n) over
-  // x^{n-1} as in update(). This is possible because the cells of a batch
-  // only write into their own entries. If given, the product of the first
-  // iteration with nonzero initial guess is computed by
-  // 'first_product(cell_function)' instead of
-  // matrix.vmult_cellwise(solution, cell_function), see
-  // step_with_first_product().
-  template<typename FirstProduct = std::nullptr_t>
+  // Square root of the global sum of 'residual_sqr' if requested
   double
-  apply_block(const bool           zero_initial_guess,
+  reduce_norm(const bool compute_norm, const double residual_sqr) const
+  {
+    return compute_norm ?
+             std::sqrt(
+               dealii::Utilities::MPI::sum(residual_sqr, solution_old.get_mpi_communicator())) :
+             0.;
+  }
+
+  // With optimized weights, the result is x = x_0 + sum_i beta_i d_{i-1} =
+  // y_degree + sum_i (beta_i - 1) d_{i-1}, where the sum is accumulated in a
+  // separate vector: it starts with (beta_1 - 1) d_0, which is (beta_1 - 1)
+  // y_1 after the first step with zero initial guess, adds (beta_{i+1} - 1)
+  // d_i in step i, and the final result is written in the last step.
+  Accumulation
+  get_accumulation(const Step & step, const bool zero_initial_guess) const
+  {
+    Accumulation accumulation;
+    if(data.polynomial_type != PolynomialType::fourth_kind_optimized)
+      return accumulation;
+    const std::vector<double> & betas = get_optimized_fourth_kind_weights(data.degree);
+    if(step.index == 0)
+    {
+      if(data.degree >= 2)
+      {
+        accumulation.mode         = 1;
+        accumulation.beta_minus_1 = betas[0] - 1.;
+      }
+    }
+    else
+    {
+      accumulation.mode         = step.index + 1 == data.degree ? 2 : 1;
+      accumulation.beta_minus_1 = betas[step.index] - 1.;
+      if(step.index == 1 && zero_initial_guess)
+        accumulation.scale_solution = betas[0] - 1.;
+      else
+        accumulation.read = true;
+    }
+    return accumulation;
+  }
+
+  // Chebyshev iteration with the point-Jacobi preconditioner in
+  // data.preconditioner or data.preconditioner_bf16, see update()
+  template<typename FirstProduct>
+  double
+  apply_point(const bool           zero_initial_guess,
               VectorType &         solution,
               const VectorType &   rhs,
               const bool           compute_final_norm,
-              const FirstProduct * first_product = nullptr) const
+              const FirstProduct * first_product) const
   {
-    constexpr bool has_first_product         = !std::is_same_v<FirstProduct, std::nullptr_t>;
-    using VectorizedArrayType                = dealii::VectorizedArray<Number>;
-    constexpr unsigned int n_lanes           = VectorizedArrayType::size();
-    const bool             fourth_kind       = data.polynomial_type != PolynomialType::first_kind;
-    const double           rho               = data.max_eigenvalue;
-    const Number           factor_first_step = fourth_kind ? 4. / (3. * rho) : 1. / theta;
-    if(block_buffer.size() < 3 * matrix->n_dofs_per_cell())
-      block_buffer.resize_fast(3 * matrix->n_dofs_per_cell());
-    const Number *     rhs_ptr      = rhs.begin();
-    const unsigned int n_batches    = matrix->n_cell_batches();
-    double             residual_sqr = 0;
+    PointUpdateData update_data;
+    update_data.rhs = rhs.begin();
+    update_data.diagonal =
+      data.preconditioner ? data.preconditioner->get_vector().begin() : nullptr;
+    update_data.diagonal_bf16   = data.preconditioner_bf16.data();
+    update_data.accumulated     = accumulated_update.begin();
+    const unsigned int n_owned  = solution.locally_owned_size();
+    const bool         use_bf16 = update_data.diagonal == nullptr;
+    AssertThrow(!use_bf16 || data.preconditioner_bf16.size() == n_owned,
+                dealii::ExcMessage("The BF16 diagonal has " +
+                                   std::to_string(data.preconditioner_bf16.size()) +
+                                   " entries, but the vector " + std::to_string(n_owned)));
 
-    const auto iterate = [&](const bool   first_update,
-                             const bool   compute_norm,
-                             const Number factor1,
-                             const Number factor2) {
-      const Number * solution_ptr = solution.begin();
-      Number *       new_solution = solution_old.begin();
-      residual_sqr                = 0;
-      const auto cell_function    = [&](const unsigned int cell, VectorizedArrayType * matvec) {
-        const unsigned int    n_dofs   = matrix->n_dofs_per_cell();
-        VectorizedArrayType * residual = block_buffer.data();
-        VectorizedArrayType * sol      = block_buffer.data() + n_dofs;
-        matrix->read_cell_dofs(cell, rhs_ptr, residual);
-        VectorizedArrayType sum = VectorizedArrayType();
-        for(unsigned int i = 0; i < n_dofs; ++i)
-        {
-          residual[i] -= matvec[i];
-          if(compute_norm)
-            sum += residual[i] * residual[i];
-        }
-        // only the active lanes: the others hold the data of the first lane
-        // and the operator applied to unrelated entries
-        if(compute_norm)
-        {
-          const unsigned int n_active = matrix->n_active_lanes(cell);
-          if(n_active == n_lanes)
-            residual_sqr += sum.sum();
-          else
-            for(unsigned int v = 0; v < n_active; ++v)
-              residual_sqr += sum[v];
-        }
-        matrix->apply_block_inverse_cell(cell, residual);
-        std::array<unsigned int, n_lanes> offsets;
-        for(unsigned int i = 0; i < n_lanes; ++i)
-          offsets[i] = i * n_dofs;
-        dealii::vectorized_transpose_and_store(false, n_dofs, residual, offsets.data(), &sol[0][0]);
-        const std::array<unsigned int, n_lanes> cell_indices = matrix->get_dof_indices()[cell];
-        bool                                    contiguous   = true;
-        for(unsigned int i = 1; i < n_lanes; ++i)
-          if(cell_indices[i] != cell_indices[0] + i * n_dofs)
+    // With a zero initial guess, the first iteration x^1 = f_0 P^{-1} b
+    // does not need a matrix-vector product. If the operator supports it, we
+    // compute it on the fly in the matrix-vector product of the second
+    // iteration, which reads x^1, before each entry is read for the first
+    // time. This saves a separate pass through the vectors.
+    const bool fuse_first_step =
+      internal::has_vmult_scratch_with_before_loop<OperatorType>::value && zero_initial_guess &&
+      data.degree >= 2 && std::abs(delta) >= 1e-40;
+    const Number first_factor = first_step_factor();
+
+    return run(
+      zero_initial_guess,
+      compute_final_norm,
+      rhs,
+      [&](const Number factor) {
+        if(fuse_first_step)
+          return;
+        if constexpr(std::is_same_v<Number, float>)
+          if(use_bf16)
           {
-            contiguous = false;
-            break;
+            first_step<true>(0, n_owned, factor, update_data, solution.begin());
+            return;
           }
+        first_step<false>(0, n_owned, factor, update_data, solution.begin());
+      },
+      [&](const Step & step) {
+        update_data.first_update = step.first_update;
+        update_data.compute_norm = step.compute_norm;
+        update_data.factor1      = step.factor1;
+        update_data.factor2      = step.factor2;
+        update_data.solution     = solution.begin();
+        update_data.new_solution = solution_old.begin();
+        update_data.accumulation = get_accumulation(step, zero_initial_guess);
+        return iterate_point(step,
+                             solution,
+                             update_data,
+                             fuse_first_step && step.index == 1,
+                             first_factor,
+                             first_product);
+      });
+  }
 
-        const Number factor1_plus_1 = 1. + factor1;
-        if(contiguous)
-        {
-          const Number * sol_ptr     = solution_ptr + cell_indices[0];
-          const Number * res_ptr     = &sol[0][0];
-          Number *       new_sol_ptr = new_solution + cell_indices[0];
-          if(first_update)
-          {
-            DEAL_II_OPENMP_SIMD_PRAGMA
-            for(unsigned int i = 0; i < n_dofs * n_lanes; ++i)
-              new_sol_ptr[i] = factor1_plus_1 * sol_ptr[i] + factor2 * res_ptr[i];
-          }
-          else
-          {
-            DEAL_II_OPENMP_SIMD_PRAGMA
-            for(unsigned int i = 0; i < n_dofs * n_lanes; ++i)
-              new_sol_ptr[i] =
-                factor1_plus_1 * sol_ptr[i] - factor1 * new_sol_ptr[i] + factor2 * res_ptr[i];
-          }
-        }
-        else
-        {
-          for(unsigned int lane = 0; lane < matrix->n_active_lanes(cell); ++lane)
-          {
-            const Number * sol_ptr     = solution_ptr + cell_indices[lane];
-            const Number * res_ptr     = &sol[0][0] + lane * n_dofs;
-            Number *       new_sol_ptr = new_solution + cell_indices[lane];
-            if(first_update)
-            {
-              DEAL_II_OPENMP_SIMD_PRAGMA
-              for(unsigned int i = 0; i < n_dofs; ++i)
-                new_sol_ptr[i] = factor1_plus_1 * sol_ptr[i] + factor2 * res_ptr[i];
-            }
-            else
-            {
-              DEAL_II_OPENMP_SIMD_PRAGMA
-              for(unsigned int i = 0; i < n_dofs; ++i)
-                new_sol_ptr[i] =
-                  factor1_plus_1 * sol_ptr[i] - factor1 * new_sol_ptr[i] + factor2 * res_ptr[i];
-            }
-          }
-        }
-      };
-      if constexpr(has_first_product)
+  // One step of apply_point(): the product with 'after_loop' given by
+  // PointUpdate, computed by 'first_product' in the first iteration with
+  // nonzero initial guess, and with the first iteration with zero initial
+  // guess computed within the product if 'with_first_step' is set
+  template<typename FirstProduct>
+  double
+  iterate_point(const Step &            step,
+                VectorType &            solution,
+                const PointUpdateData & update_data,
+                const bool              with_first_step,
+                const Number            first_factor,
+                const FirstProduct *    first_product) const
+  {
+    double residual_sqr = 0;
+    if constexpr(std::is_same_v<Number, float>)
+      if(update_data.diagonal == nullptr)
       {
-        if(first_update && !zero_initial_guess)
-          (*first_product)(cell_function);
-        else
-          matrix->vmult_cellwise(solution, cell_function);
+        point_product<true>(
+          step, solution, update_data, with_first_step, first_factor, first_product, residual_sqr);
+        solution.swap(solution_old);
+        return reduce_norm(step.compute_norm, residual_sqr);
       }
-      else
-        matrix->vmult_cellwise(solution, cell_function);
-      solution.swap(solution_old);
-      return compute_norm ?
-               std::sqrt(
-                 dealii::Utilities::MPI::sum(residual_sqr, solution.get_mpi_communicator())) :
-               0.;
-    };
+    point_product<false>(
+      step, solution, update_data, with_first_step, first_factor, first_product, residual_sqr);
+    solution.swap(solution_old);
+    return reduce_norm(step.compute_norm, residual_sqr);
+  }
 
-    // first iteration: x^1 = x^0 + f P^{-1} (b - A x^0)
-    double residual_norm = 0;
-    if(zero_initial_guess)
-    {
-      VectorizedArrayType * residual = block_buffer.data();
-      for(unsigned int cell = 0; cell < n_batches; ++cell)
+  // The product of iterate_point() with the given format of the diagonal
+  template<bool use_bf16, typename FirstProduct>
+  void
+  point_product(const Step &            step,
+                VectorType &            solution,
+                const PointUpdateData & update_data,
+                const bool              with_first_step,
+                const Number            first_factor,
+                const FirstProduct *    first_product,
+                double &                residual_sqr) const
+  {
+    const PointUpdate<use_bf16> after_loop{update_data, residual_sqr};
+    if constexpr(!std::is_same_v<FirstProduct, std::nullptr_t>)
+      if(step.index == 0)
       {
-        matrix->read_cell_dofs(cell, rhs_ptr, residual);
-        matrix->apply_block_inverse_cell(cell, residual);
-        const unsigned int n_dofs = matrix->n_dofs_per_cell();
-        for(unsigned int i = 0; i < n_dofs; ++i)
-          residual[i] *= factor_first_step;
-        matrix->write_cell_dofs(cell, residual, solution.begin());
+        (*first_product)(after_loop);
+        return;
       }
-      if(compute_final_norm && data.degree < 2)
-        residual_norm = rhs.l2_norm();
-    }
-    else
-      residual_norm = iterate(true, compute_final_norm && data.degree < 2, 0., factor_first_step);
-
-    if(data.degree < 2 || std::abs(delta) < 1e-40)
-      return residual_norm;
-
-    double       rhok  = delta / theta;
-    const double sigma = theta / delta;
-    for(unsigned int k = 0; k < data.degree - 1; ++k)
-    {
-      Number factor1, factor2;
-      if(fourth_kind)
+    if constexpr(internal::has_vmult_scratch_with_before_loop<OperatorType>::value)
+      if(with_first_step)
       {
-        factor1 = (2. * k + 1.) / (2. * k + 5.);
-        factor2 = (8. * k + 12.) / ((2. * k + 5.) * rho);
+        matrix->vmult_scratch(solution,
+                              FirstStep<use_bf16>{update_data, first_factor, solution.begin()},
+                              after_loop);
+        return;
       }
-      else
-      {
-        const double rhokp = 1. / (2. * sigma - rhok);
-        factor1            = rhokp * rhok;
-        factor2            = 2. * rhokp / delta;
-        rhok               = rhokp;
-      }
-      residual_norm = iterate(zero_initial_guess && k == 0,
-                              compute_final_norm && k + 2 == data.degree,
-                              factor1,
-                              factor2);
-    }
-    return residual_norm;
+    matrix->vmult_scratch(solution, after_loop);
   }
 
   // Chebyshev iteration with the block-Jacobi preconditioner embedded in the
@@ -1024,246 +975,114 @@ private:
   // chunks flagged by the operator), and the operator adds f_2 P^{-1} r on
   // each block once r is complete there, which gives x^{n+1} = w + f_2
   // P^{-1} r.
+  template<typename FirstProduct>
   double
-  apply_embedded_block(const bool         zero_initial_guess,
-                       VectorType &       solution,
-                       const VectorType & rhs,
-                       const bool         compute_final_norm) const
+  apply_block(const bool           zero_initial_guess,
+              VectorType &         solution,
+              const VectorType &   rhs,
+              const bool           compute_final_norm,
+              const FirstProduct * first_product) const
   {
-    const bool     fourth_kind       = data.polynomial_type != PolynomialType::first_kind;
-    const double   rho               = data.max_eigenvalue;
-    const Number   factor_first_step = fourth_kind ? 4. / (3. * rho) : 1. / theta;
-    const Number * rhs_ptr           = rhs.begin();
-
-    const auto iterate = [&](const bool   first_update,
-                             const bool   compute_norm,
-                             const Number factor1,
-                             const Number factor2) {
-      const Number *        solution_ptr   = solution.begin();
-      Number *              new_solution   = solution_old.begin();
-      Number *              residual       = global_residual.begin();
-      const unsigned char * residual_flags = matrix->get_block_residual_chunks().data();
-      double                residual_sqr   = 0;
-      const auto            after_loop =
-        [&](const unsigned int begin, const unsigned int end, const Number * matvec) {
-          const auto run = [&](auto first, auto norm) {
-            residual_sqr +=
-              embedded_block_update<decltype(first)::value, decltype(norm)::value>(begin,
-                                                                                   end,
-                                                                                   factor1,
-                                                                                   matvec,
-                                                                                   rhs_ptr,
-                                                                                   solution_ptr,
-                                                                                   new_solution,
-                                                                                   residual,
-                                                                                   residual_flags);
-          };
-          if(first_update)
-          {
-            if(compute_norm)
-              run(std::true_type(), std::true_type());
-            else
-              run(std::true_type(), std::false_type());
-          }
-          else if(compute_norm)
-            run(std::false_type(), std::true_type());
-          else
-            run(std::false_type(), std::false_type());
-        };
-      matrix->vmult_scratch_with_block_update(
-        solution, after_loop, rhs, global_residual, solution_old, factor2);
-      solution.swap(solution_old);
-      return compute_norm ?
-               std::sqrt(
-                 dealii::Utilities::MPI::sum(residual_sqr, solution.get_mpi_communicator())) :
-               0.;
-    };
-
-    double residual_norm = 0;
-    if(zero_initial_guess)
-    {
-      matrix->apply_block_inverse_vectorized(solution, rhs);
-      solution *= factor_first_step;
-      if(compute_final_norm && data.degree < 2)
-        residual_norm = rhs.l2_norm();
-    }
-    else
-      residual_norm = iterate(true, compute_final_norm && data.degree < 2, 0., factor_first_step);
-    if(data.degree < 2 || std::abs(delta) < 1e-40)
-      return residual_norm;
-
-    double       rhok  = delta / theta;
-    const double sigma = theta / delta;
-    for(unsigned int k = 0; k < data.degree - 1; ++k)
-    {
-      Number factor1, factor2;
-      if(fourth_kind)
-      {
-        factor1 = (2. * k + 1.) / (2. * k + 5.);
-        factor2 = (8. * k + 12.) / ((2. * k + 5.) * rho);
-      }
-      else
-      {
-        const double rhokp = 1. / (2. * sigma - rhok);
-        factor1            = rhokp * rhok;
-        factor2            = 2. * rhokp / delta;
-        rhok               = rhokp;
-      }
-      residual_norm = iterate(zero_initial_guess && k == 0,
-                              compute_final_norm && k + 2 == data.degree,
-                              factor1,
-                              factor2);
-    }
-    return residual_norm;
+    return run(
+      zero_initial_guess,
+      compute_final_norm,
+      rhs,
+      [&](const Number factor) {
+        matrix->apply_block_inverse_vectorized(solution, rhs);
+        solution *= factor;
+      },
+      [&](const Step & step) { return iterate_block(step, solution, rhs, first_product); });
   }
 
-  // Part of apply_embedded_block() on the range [begin, end) with A x^n in
-  // matvec (from entry 'begin'): r = b - A x^n, stored in 'residual' for the
-  // chunks flagged in residual_flags, and w = (1 + f_1) x^n - f_1 x^{n-1}
-  // stored over x^{n-1} in new_solution (not read in the first update).
-  // The range starts at a multiple of the SIMD width, so each vector lies
-  // within one chunk. Returns the sum of the squares of r if requested.
-  template<bool first_update, bool compute_norm>
-  static Number
-  embedded_block_update(const unsigned int    begin,
-                        const unsigned int    end,
-                        const Number          factor1,
-                        const Number *        matvec,
-                        const Number *        rhs,
-                        const Number *        solution,
-                        Number *              new_solution,
-                        Number *              residual,
-                        const unsigned char * residual_flags)
+  // One step of apply_block(), with the product computed by 'first_product'
+  // in the first iteration with nonzero initial guess
+  template<typename FirstProduct>
+  double
+  iterate_block(const Step &         step,
+                VectorType &         solution,
+                const VectorType &   rhs,
+                const FirstProduct * first_product) const
   {
-    constexpr unsigned int n_lanes    = dealii::VectorizedArray<Number>::size();
-    constexpr unsigned int chunk_size = ScratchMatrixVectorProduct<Number>::chunk_size;
-    static_assert(chunk_size % n_lanes == 0, "A vector must lie within a chunk");
-    const Number                    factor1_plus_1 = 1. + factor1;
-    const unsigned int              end_regular    = begin + (end - begin) / n_lanes * n_lanes;
-    dealii::VectorizedArray<Number> sum            = 0;
-    for(unsigned int i = begin; i < end_regular; i += n_lanes)
-    {
-      dealii::VectorizedArray<Number> r, a, x;
-      r.load(rhs + i);
-      a.load(matvec + i - begin);
-      r -= a;
-      if(residual_flags[i / chunk_size])
-        r.store(residual + i);
-      if constexpr(compute_norm)
-        sum += r * r;
-      x.load(solution + i);
-      if constexpr(first_update)
-        (factor1_plus_1 * x).store(new_solution + i);
+    const BlockUpdateData  update_data{step.first_update,
+                                      step.compute_norm,
+                                      step.factor1,
+                                      rhs.begin(),
+                                      solution.begin(),
+                                      solution_old.begin(),
+                                      global_residual.begin(),
+                                      store_block_residual ?
+                                         matrix->get_block_residual_chunks().data() :
+                                         nullptr};
+    double                 residual_sqr = 0;
+    const BlockPointUpdate after_loop{update_data, residual_sqr};
+    if constexpr(!std::is_same_v<FirstProduct, std::nullptr_t>)
+      if(step.index == 0)
+        (*first_product)(after_loop, rhs, global_residual, solution_old, step.factor2);
       else
-      {
-        dealii::VectorizedArray<Number> x_old;
-        x_old.load(new_solution + i);
-        (factor1_plus_1 * x - factor1 * x_old).store(new_solution + i);
-      }
-    }
-    Number result = 0;
-    if constexpr(compute_norm)
-      for(unsigned int v = 0; v < n_lanes; ++v)
-        result += sum[v];
-    for(unsigned int i = end_regular; i < end; ++i)
-    {
-      const Number r = rhs[i] - matvec[i - begin];
-      if(residual_flags[i / chunk_size])
-        residual[i] = r;
-      if constexpr(compute_norm)
-        result += r * r;
-      new_solution[i] = first_update ? factor1_plus_1 * solution[i] :
-                                       factor1_plus_1 * solution[i] - factor1 * new_solution[i];
-    }
-    return result;
+        matrix->vmult_scratch_with_block_update(
+          solution, after_loop, rhs, global_residual, solution_old, step.factor2);
+    else
+      matrix->vmult_scratch_with_block_update(
+        solution, after_loop, rhs, global_residual, solution_old, step.factor2);
+    solution.swap(solution_old);
+    return reduce_norm(step.compute_norm, residual_sqr);
   }
 
   // Plain Chebyshev iteration on whole vectors with the operator's vmult()
-  // and data.global_preconditioner, with the same coefficients as apply()
+  // and data.global_preconditioner
   double
   apply_global(const bool         zero_initial_guess,
                VectorType &       solution,
                const VectorType & rhs,
                const bool         compute_final_norm) const
   {
-    const bool   fourth_kind       = data.polynomial_type != PolynomialType::first_kind;
-    const double rho               = data.max_eigenvalue;
-    const Number factor_first_step = fourth_kind ? 4. / (3. * rho) : 1. / theta;
-    double       residual_norm     = 0;
-
-    // first iteration x^1 = x^0 + f P^{-1} (b - A x^0), keeping x^0 in
-    // solution_old
-    if(zero_initial_guess)
-    {
-      data.global_preconditioner(global_update, rhs);
-      solution.equ(factor_first_step, global_update);
-      solution_old = 0;
-      if(compute_final_norm && data.degree < 2)
-        residual_norm = rhs.l2_norm();
-    }
-    else
-    {
-      matrix->vmult(global_residual, solution);
-      global_residual.sadd(-1., 1., rhs);
-      if(compute_final_norm && data.degree < 2)
-        residual_norm = global_residual.l2_norm();
-      data.global_preconditioner(global_update, global_residual);
-      solution_old = solution;
-      solution.add(factor_first_step, global_update);
-    }
-    if(data.degree < 2 || std::abs(delta) < 1e-40)
-      return residual_norm;
-
-    double       rhok  = delta / theta;
-    const double sigma = theta / delta;
-    for(unsigned int k = 0; k < data.degree - 1; ++k)
-    {
-      double factor1, factor2;
-      if(fourth_kind)
-      {
-        factor1 = (2. * k + 1.) / (2. * k + 5.);
-        factor2 = (8. * k + 12.) / ((2. * k + 5.) * rho);
-      }
-      else
-      {
-        const double rhokp = 1. / (2. * sigma - rhok);
-        factor1            = rhokp * rhok;
-        factor2            = 2. * rhokp / delta;
-        rhok               = rhokp;
-      }
-      matrix->vmult(global_residual, solution);
-      global_residual.sadd(-1., 1., rhs);
-      if(compute_final_norm && k + 2 == data.degree)
-        residual_norm = global_residual.l2_norm();
-      data.global_preconditioner(global_update, global_residual);
-      // x^{n+1} = (1 + f_1) x^n - f_1 x^{n-1} + f_2 P^{-1} r^n
-      solution_old.sadd(-factor1, 1. + factor1, solution);
-      solution_old.add(factor2, global_update);
-      solution.swap(solution_old);
-    }
-    return residual_norm;
+    return run(
+      zero_initial_guess,
+      compute_final_norm,
+      rhs,
+      [&](const Number factor) {
+        data.global_preconditioner(global_update, rhs);
+        solution.equ(factor, global_update);
+      },
+      [&](const Step & step) {
+        matrix->vmult(global_residual, solution);
+        global_residual.sadd(-1., 1., rhs);
+        const double residual_norm = step.compute_norm ? global_residual.l2_norm() : 0.;
+        data.global_preconditioner(global_update, global_residual);
+        // x^{n+1} = (1 + f_1) x^n - f_1 x^{n-1} + f_2 P^{-1} r^n, with
+        // x^{n-1} not read in the first update
+        if(step.first_update)
+          solution_old.equ(1. + step.factor1, solution);
+        else
+          solution_old.sadd(-step.factor1, 1. + step.factor1, solution);
+        solution_old.add(step.factor2, global_update);
+        solution.swap(solution_old);
+        return residual_norm;
+      });
   }
 
   // Compute x^1 = f P^{-1} b on the range [begin, end), the first iteration
-  // with zero initial guess
+  // with zero initial guess, with the inverse diagonal from data
   template<bool use_bf16>
   static void
-  first_step(const unsigned int    begin,
-             const unsigned int    end,
-             const Number          factor,
-             const Number *        rhs,
-             const Number *        diagonal,
-             const std::uint16_t * diagonal_bf16,
-             Number *              solution)
+  first_step(const unsigned int      begin,
+             const unsigned int      end,
+             const Number            factor,
+             const PointUpdateData & data,
+             Number *                solution)
   {
-    constexpr unsigned int n_lanes     = dealii::VectorizedArray<Number>::size();
-    const unsigned int     end_regular = begin + (end - begin) / n_lanes * n_lanes;
+    using VectorizedArrayType            = dealii::VectorizedArray<Number>;
+    constexpr unsigned int n_lanes       = VectorizedArrayType::size();
+    const Number *         rhs           = data.rhs;
+    const Number *         diagonal      = data.diagonal;
+    const std::uint16_t *  diagonal_bf16 = data.diagonal_bf16;
+    const unsigned int     end_regular   = begin + (end - begin) / n_lanes * n_lanes;
     for(unsigned int i = begin; i < end_regular; i += n_lanes)
     {
-      dealii::VectorizedArray<Number> rhs_i, diag_i;
+      VectorizedArrayType rhs_i, diag_i;
       rhs_i.load(rhs + i);
       if constexpr(use_bf16)
-        diag_i = load_bf16_into_float<dealii::VectorizedArray<Number>>(diagonal_bf16 + i);
+        diag_i = load_bf16_into_float<VectorizedArrayType>(diagonal_bf16 + i);
       else
         diag_i.load(diagonal + i);
       (factor * diag_i * rhs_i).store(solution + i);
@@ -1278,43 +1097,46 @@ private:
   }
 
   // Compute x^{n+1} = x^n + f_1 (x^n - x^{n-1}) + f_2 P^{-1} (b - A x^n) on
-  // the range [begin, end), where the vector new_solution holds x^{n-1} on
-  // entry (not read in the first update, where f_1 is zero) and x^{n+1} on
-  // exit, and matvec points to the entry 'begin' of A x^n. The range starts
-  // at a multiple of the SIMD width and only the last range of the vector
-  // can have a remainder. Returns the sum of the squares of the residual
-  // entries if requested. With use_bf16, the inverse diagonal is read from
-  // diagonal_bf16, otherwise from diagonal.
+  // the range [begin, end), where the vector data.new_solution holds
+  // x^{n-1} on entry (not read in the first update, where f_1 is zero) and
+  // x^{n+1} on exit, and matvec points to the entry 'begin' of A x^n. The
+  // range starts at a multiple of the SIMD width and only the last range of
+  // the vector can have a remainder. Returns the sum of the squares of the
+  // residual entries if requested. With use_bf16, the inverse diagonal is
+  // read from data.diagonal_bf16, otherwise from data.diagonal.
   //
   // For the optimized fourth-kind weights, 'accumulation_mode' selects the
   // treatment of the weighted updates with d = x^{n+1} - x^n:
   // 0: none;
-  // 1: e = e_old + (beta - 1) d stored in 'accumulated';
+  // 1: e = e_old + (beta - 1) d stored in data.accumulated;
   // 2: like 1, but x^{n+1} + e is stored in new_solution as the final result,
-  // where e_old is read from 'accumulated' if accumulation.read is set, and
-  // otherwise computed as accumulation.scale_solution * x^n.
+  // where e_old is read from data.accumulated if accumulation.read is set,
+  // and otherwise computed as accumulation.scale_solution * x^n.
   template<bool first_update, bool compute_norm, bool use_bf16, int accumulation_mode>
   static Number
-  update(const unsigned int    begin,
-         const unsigned int    end,
-         const Number          factor1,
-         const Number          factor2,
-         const Number *        matvec,
-         const Number *        rhs,
-         const Number *        diagonal,
-         const std::uint16_t * diagonal_bf16,
-         const Number *        solution,
-         Number *              new_solution,
-         const Accumulation &  accumulation,
-         Number *              accumulated)
+  update(const unsigned int      begin,
+         const unsigned int      end,
+         const Number *          matvec,
+         const PointUpdateData & data)
   {
-    constexpr unsigned int          n_lanes        = dealii::VectorizedArray<Number>::size();
-    const Number                    factor1_plus_1 = 1. + factor1;
-    const unsigned int              end_regular    = begin + (end - begin) / n_lanes * n_lanes;
-    dealii::VectorizedArray<Number> sum            = 0;
-    const bool                      read_acc       = accumulation.read;
-    const Number                    scale_solution = accumulation.scale_solution;
-    const Number                    beta_minus_1   = accumulation.beta_minus_1;
+    using VectorizedArrayType      = dealii::VectorizedArray<Number>;
+    constexpr unsigned int n_lanes = VectorizedArrayType::size();
+    // local copies of the data, so that they are not re-loaded after the
+    // stores into the vectors
+    const Number          factor1        = data.factor1;
+    const Number          factor2        = data.factor2;
+    const Number          factor1_plus_1 = 1. + factor1;
+    const Number *        rhs            = data.rhs;
+    const Number *        diagonal       = data.diagonal;
+    const std::uint16_t * diagonal_bf16  = data.diagonal_bf16;
+    const Number *        solution       = data.solution;
+    Number *              new_solution   = data.new_solution;
+    Number *              accumulated    = data.accumulated;
+    const bool            read_acc       = data.accumulation.read;
+    const Number          scale_solution = data.accumulation.scale_solution;
+    const Number          beta_minus_1   = data.accumulation.beta_minus_1;
+    const unsigned int    end_regular    = begin + (end - begin) / n_lanes * n_lanes;
+    VectorizedArrayType   sum            = 0;
     // store the new iterate, including the accumulated weighted updates if
     // requested
     const auto store = [&](const auto & sol_i, const auto & result_i, const unsigned int i) {
@@ -1363,23 +1185,23 @@ private:
     };
     for(unsigned int i = begin; i < end_regular; i += n_lanes)
     {
-      dealii::VectorizedArray<Number> rhs_i, sol_i, tmp_i, diag_i;
+      VectorizedArrayType rhs_i, sol_i, tmp_i, diag_i;
       rhs_i.load(rhs + i);
       if constexpr(use_bf16)
-        diag_i = load_bf16_into_float<dealii::VectorizedArray<Number>>(diagonal_bf16 + i);
+        diag_i = load_bf16_into_float<VectorizedArrayType>(diagonal_bf16 + i);
       else
         diag_i.load(diagonal + i);
       sol_i.load(solution + i);
       tmp_i.load(matvec + i - begin);
-      const dealii::VectorizedArray<Number> residual_i = rhs_i - tmp_i;
+      const VectorizedArrayType residual_i = rhs_i - tmp_i;
       if constexpr(compute_norm)
         sum += residual_i * residual_i;
-      dealii::VectorizedArray<Number> result_i;
+      VectorizedArrayType result_i;
       if constexpr(first_update)
         result_i = factor1_plus_1 * sol_i + factor2 * diag_i * residual_i;
       else
       {
-        dealii::VectorizedArray<Number> sol_old_i;
+        VectorizedArrayType sol_old_i;
         sol_old_i.load(new_solution + i);
         result_i = factor1_plus_1 * sol_i - factor1 * sol_old_i + factor2 * diag_i * residual_i;
       }
@@ -1410,6 +1232,70 @@ private:
       return Number();
   }
 
+  // Part of apply_block() on the range [begin, end) with A x^n in matvec
+  // (from entry 'begin'): r = b - A x^n, stored in data.residual for the
+  // chunks flagged in data.residual_flags (if set), and w = (1 + f_1) x^n -
+  // f_1 x^{n-1} stored over x^{n-1} in data.new_solution (not read in the
+  // first update). With residual flags, the range starts at a multiple of
+  // the SIMD width, so each vector lies within one chunk. Returns the sum of
+  // the squares of r if requested.
+  template<bool first_update, bool compute_norm>
+  static Number
+  block_point_update(const unsigned int      begin,
+                     const unsigned int      end,
+                     const Number *          matvec,
+                     const BlockUpdateData & data)
+  {
+    using VectorizedArrayType         = dealii::VectorizedArray<Number>;
+    constexpr unsigned int n_lanes    = VectorizedArrayType::size();
+    constexpr unsigned int chunk_size = ScratchMatrixVectorProduct<Number>::chunk_size;
+    static_assert(chunk_size % n_lanes == 0, "A vector must lie within a chunk");
+    const Number                factor1        = data.factor1;
+    const Number                factor1_plus_1 = 1. + factor1;
+    const Number *              rhs            = data.rhs;
+    const Number *              solution       = data.solution;
+    Number *                    new_solution   = data.new_solution;
+    Number *                    residual       = data.residual;
+    const unsigned char * const residual_flags = data.residual_flags;
+    const unsigned int          end_regular    = begin + (end - begin) / n_lanes * n_lanes;
+    VectorizedArrayType         sum            = 0;
+    for(unsigned int i = begin; i < end_regular; i += n_lanes)
+    {
+      VectorizedArrayType r, a, x;
+      r.load(rhs + i);
+      a.load(matvec + i - begin);
+      r -= a;
+      if(residual_flags != nullptr && residual_flags[i / chunk_size])
+        r.store(residual + i);
+      if constexpr(compute_norm)
+        sum += r * r;
+      x.load(solution + i);
+      if constexpr(first_update)
+        (factor1_plus_1 * x).store(new_solution + i);
+      else
+      {
+        VectorizedArrayType x_old;
+        x_old.load(new_solution + i);
+        (factor1_plus_1 * x - factor1 * x_old).store(new_solution + i);
+      }
+    }
+    Number result = 0;
+    if constexpr(compute_norm)
+      for(unsigned int v = 0; v < n_lanes; ++v)
+        result += sum[v];
+    for(unsigned int i = end_regular; i < end; ++i)
+    {
+      const Number r = rhs[i] - matvec[i - begin];
+      if(residual_flags != nullptr && residual_flags[i / chunk_size])
+        residual[i] = r;
+      if constexpr(compute_norm)
+        result += r * r;
+      new_solution[i] = first_update ? factor1_plus_1 * solution[i] :
+                                       factor1_plus_1 * solution[i] - factor1 * new_solution[i];
+    }
+    return result;
+  }
+
   const OperatorType * matrix = nullptr;
   double               delta  = 1.;
   double               theta  = 1.;
@@ -1422,12 +1308,15 @@ private:
   // optimized fourth-kind iteration, empty otherwise
   mutable VectorType accumulated_update;
 
-  // residual and preconditioned residual in apply_global()
+  // residual and preconditioned residual in apply_global(); the residual
+  // for the chunks flagged by the operator in apply_block(), empty if
+  // there are none
   mutable VectorType global_residual;
   mutable VectorType global_update;
 
-  // cell values of the residual, solution and old solution in apply_block()
-  mutable dealii::AlignedVector<dealii::VectorizedArray<Number>> block_buffer;
+  // whether any of the flags of get_block_residual_chunks() of the
+  // operator is set, i.e., the residual is stored in apply_block()
+  bool store_block_residual = false;
 };
 
 } // namespace ExaDG

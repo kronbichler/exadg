@@ -2589,7 +2589,7 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
         smoother_data_dg.preconditioner.reset();
       if(dg_block_jacobi)
       {
-        smoother_data_dg.use_cell_block_inverse = true;
+        smoother_data_dg.use_embedded_block_inverse = true;
         smoother_data_dg.preconditioner.reset();
         smoother_data_dg.preconditioner_bf16.clear();
       }
@@ -2887,20 +2887,13 @@ private:
                                      const VectorType & rhs_dg,
                                      const VectorType & fe_correction) const
   {
-    // the smoother hands over 'after_loop' for the ranges of the scratch
-    // array, or the cell function with the block-Jacobi preconditioner
-    mg_smoother_dg.step_with_first_product(solution, rhs_dg, [&](const auto & output) {
-      using Output = std::decay_t<decltype(output)>;
-      if constexpr(std::is_invocable_v<Output, unsigned int, VectorizedArrayType *>)
-        dg_matrix.vmult_cellwise_with_prolongation(solution,
-                                                   fe_correction,
-                                                   mg_matrices[max_level],
-                                                   output);
-      else
-        dg_matrix.vmult_scratch_with_prolongation(solution,
-                                                  fe_correction,
-                                                  mg_matrices[max_level],
-                                                  output);
+    // the smoother hands over 'after_loop', followed by the arguments of
+    // the block update with the block-Jacobi preconditioner
+    mg_smoother_dg.step_with_first_product(solution, rhs_dg, [&](auto &... arguments) {
+      dg_matrix.vmult_scratch_with_prolongation(solution,
+                                                fe_correction,
+                                                mg_matrices[max_level],
+                                                arguments...);
     });
   }
 

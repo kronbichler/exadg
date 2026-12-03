@@ -5389,23 +5389,51 @@ public:
     }
   }
 
-  // Matrix-vector product that hands the result of each cell batch, which
-  // is complete after the batch as each cell only writes into its own
-  // entries, to 'cell_function(cell, values)' in the layout of
-  // read_cell_dofs() instead of writing it into a vector. The array
-  // 'values' can be modified by the function.
-  template<typename CellFunction>
+  // The block-Jacobi preconditioner on whole vectors, under the name of the
+  // interface of the embedded block inverse of PreconditionChebyshevScratch
   void
-  vmult_cellwise(const VectorType & src, const CellFunction & cell_function) const
+  apply_block_inverse_vectorized(VectorType & dst, const VectorType & src) const
   {
+    apply_block_inverse(dst, src);
+  }
+
+  // Chunks whose residual vmult_scratch_with_block_update() reads after the
+  // loop: none, as the blocks are the cells
+  const std::vector<unsigned char> &
+  get_block_residual_chunks() const
+  {
+    static const std::vector<unsigned char> none;
+    return none;
+  }
+
+  // Variant of vmult_scratch() with the block-Jacobi preconditioner of
+  // the cells, with the interface of
+  // LaplaceOperatorFE::vmult_scratch_with_block_update(): as each cell only
+  // writes into its own entries, the product of a cell batch is complete
+  // after the batch, so it is passed to 'after_loop' right away, followed
+  // by the addition of factor * P^{-1} (rhs - A src) on the cells into
+  // 'target'. The vector 'residual' is not used.
+  template<typename AfterLoop>
+  void
+  vmult_scratch_with_block_update(const VectorType & src,
+                                  const AfterLoop &  after_loop,
+                                  const VectorType & rhs,
+                                  const VectorType & residual,
+                                  VectorType &       target,
+                                  const Number       factor) const
+  {
+    (void)residual;
     AssertThrow(factor_laplace != 0., ExcNotImplemented());
     Timer total_timer;
     timings[0] += 1;
     exchange_face_data(src);
 
-    Timer time;
+    Timer             time;
+    const BlockUpdate block{rhs, target, factor};
     for(unsigned int cell = 0; cell < n_cell_batches(); ++cell)
-      dispatch_cell_operation_cellwise(cell, src, cell_function);
+      dispatch_cell_operation_cellwise(cell, src, [&](const unsigned int c, auto * product) {
+        update_cell_block(c, product, after_loop, block);
+      });
     timings[7] += time.wall_time();
     timings[8] += time.wall_time();
     timings[9] += total_timer.wall_time();
@@ -5643,35 +5671,44 @@ public:
                                   const LaplaceOperatorFE<dim, Number> & fe_operator,
                                   const AfterLoop &                      after_loop) const
   {
-    do_vmult_with_prolongation<false>(src, fe_correction, fe_operator, after_loop);
+    do_vmult_with_prolongation(src, fe_correction, fe_operator, after_loop, nullptr);
   }
 
-  // Variant of vmult_scratch_with_prolongation() that hands the result of
-  // each cell batch to 'cell_function' like vmult_cellwise(): the result is
-  // the same as prolongate_and_add() followed by vmult_cellwise(). As each
-  // cell is prolongated before the first cell batch reading it, which is at
-  // the latest the cell batch itself, 'cell_function' sees the updated
-  // entries of src on the cells of the batch.
-  template<typename CellFunction>
+  // Variant of vmult_scratch_with_prolongation() with the block-Jacobi
+  // preconditioner like vmult_scratch_with_block_update(): the result is the
+  // same as prolongate_and_add() followed by
+  // vmult_scratch_with_block_update(). As each cell is prolongated before
+  // the first cell batch reading it, which is at the latest the cell batch
+  // itself, 'after_loop' sees the updated entries of src on the cells of
+  // the batch.
+  template<typename AfterLoop>
   void
-  vmult_cellwise_with_prolongation(VectorType &                           src,
-                                   const VectorType &                     fe_correction,
-                                   const LaplaceOperatorFE<dim, Number> & fe_operator,
-                                   const CellFunction &                   cell_function) const
+  vmult_scratch_with_prolongation(VectorType &                           src,
+                                  const VectorType &                     fe_correction,
+                                  const LaplaceOperatorFE<dim, Number> & fe_operator,
+                                  const AfterLoop &                      after_loop,
+                                  const VectorType &                     rhs,
+                                  const VectorType &                     residual,
+                                  VectorType &                           target,
+                                  const Number                           factor) const
   {
-    do_vmult_with_prolongation<true>(src, fe_correction, fe_operator, cell_function);
+    (void)residual;
+    const BlockUpdate block{rhs, target, factor};
+    do_vmult_with_prolongation(src, fe_correction, fe_operator, after_loop, block);
   }
 
-  // Implementation of vmult_scratch_with_prolongation() (cellwise = false,
-  // 'output' is 'after_loop') and vmult_cellwise_with_prolongation()
-  // (cellwise = true, 'output' is 'cell_function')
-  template<bool cellwise, typename Output>
+  // Implementation of vmult_scratch_with_prolongation(), without the
+  // block-Jacobi preconditioner if 'block' is nullptr, otherwise with the
+  // BlockUpdate
+  template<typename AfterLoop, typename Block>
   void
   do_vmult_with_prolongation(VectorType &                           src,
                              const VectorType &                     fe_correction,
                              const LaplaceOperatorFE<dim, Number> & fe_operator,
-                             const Output &                         output) const
+                             const AfterLoop &                      after_loop,
+                             const Block &                          block) const
   {
+    constexpr bool cellwise = !std::is_same_v<Block, std::nullptr_t>;
     AssertThrow(factor_laplace != 0., ExcNotImplemented());
     AssertThrow(dof_indices.size() == fe_operator.n_cell_batches(),
                 ExcMessage("The DG and FE operators must use the same cell batches, see the "
@@ -5694,7 +5731,7 @@ public:
     }
     if(use_prolongation_batches)
     {
-      vmult_with_prolongation_batches<cellwise>(src, fe_correction, output);
+      vmult_with_prolongation_batches(src, fe_correction, after_loop, block);
       return;
     }
 
@@ -5728,7 +5765,9 @@ public:
       for(unsigned int cell = 0; cell < n_cell_batches; ++cell)
       {
         run_prolongation_list(cell);
-        dispatch_cell_operation_cellwise(cell, src, output);
+        dispatch_cell_operation_cellwise(cell, src, [&](const unsigned int c, auto * product) {
+          update_cell_block(c, product, after_loop, block);
+        });
       }
     else
     {
@@ -5737,8 +5776,8 @@ public:
           run_prolongation_list(cell);
           dispatch_cell_operation(cell, src, scratch_indices[cell], scratch_array);
         },
-        output);
-      scratch.finish_loop(output, {});
+        after_loop);
+      scratch.finish_loop(after_loop, {});
     }
     fe_correction.zero_out_ghost_values();
 
@@ -5749,41 +5788,44 @@ public:
 
   // Part of do_vmult_with_prolongation() with the batches of
   // setup_prolongation_batches()
-  template<bool cellwise, typename Output>
+  template<typename AfterLoop, typename Block>
   void
   vmult_with_prolongation_batches(VectorType &       src,
                                   const VectorType & fe_correction,
-                                  const Output &     output) const
+                                  const AfterLoop &  after_loop,
+                                  const Block &      block) const
   {
     const unsigned int degree = shape_info.data[0].fe_degree;
     if(degree == 1)
-      vmult_with_prolongation_batches<1, cellwise>(src, fe_correction, output);
+      vmult_with_prolongation_batches<1>(src, fe_correction, after_loop, block);
     else if(degree == 2)
-      vmult_with_prolongation_batches<2, cellwise>(src, fe_correction, output);
+      vmult_with_prolongation_batches<2>(src, fe_correction, after_loop, block);
     else if(degree == 3)
-      vmult_with_prolongation_batches<3, cellwise>(src, fe_correction, output);
+      vmult_with_prolongation_batches<3>(src, fe_correction, after_loop, block);
     else if(degree == 4)
-      vmult_with_prolongation_batches<4, cellwise>(src, fe_correction, output);
+      vmult_with_prolongation_batches<4>(src, fe_correction, after_loop, block);
 #ifndef DEBUG
     else if(degree == 5)
-      vmult_with_prolongation_batches<5, cellwise>(src, fe_correction, output);
+      vmult_with_prolongation_batches<5>(src, fe_correction, after_loop, block);
     else if(degree == 6)
-      vmult_with_prolongation_batches<6, cellwise>(src, fe_correction, output);
+      vmult_with_prolongation_batches<6>(src, fe_correction, after_loop, block);
     else if(degree == 7)
-      vmult_with_prolongation_batches<7, cellwise>(src, fe_correction, output);
+      vmult_with_prolongation_batches<7>(src, fe_correction, after_loop, block);
     else if(degree == 8)
-      vmult_with_prolongation_batches<8, cellwise>(src, fe_correction, output);
+      vmult_with_prolongation_batches<8>(src, fe_correction, after_loop, block);
 #endif
     else
       AssertThrow(false, ExcMessage("Degree " + std::to_string(degree) + " not instantiated"));
   }
 
-  template<int degree, bool cellwise, typename Output>
+  template<int degree, typename AfterLoop, typename Block>
   void
   vmult_with_prolongation_batches(VectorType &       src,
                                   const VectorType & fe_correction,
-                                  const Output &     output) const
+                                  const AfterLoop &  after_loop,
+                                  const Block &      block) const
   {
+    constexpr bool     cellwise = !std::is_same_v<Block, std::nullptr_t>;
     Timer              total_timer;
     const unsigned int n_cell_batches = dof_indices.size();
     timings[0] += 1;
@@ -5806,7 +5848,9 @@ public:
       for(unsigned int cell = 0; cell < n_cell_batches; ++cell)
       {
         run_prolongation(cell);
-        do_cell_operation_cellwise<degree>(cell, src, output);
+        do_cell_operation_cellwise<degree>(cell, src, [&](const unsigned int c, auto * product) {
+          update_cell_block(c, product, after_loop, block);
+        });
       }
     else
     {
@@ -5815,8 +5859,8 @@ public:
           run_prolongation(cell);
           dispatch_cell_operation(cell, src, scratch_indices[cell], scratch_array);
         },
-        output);
-      scratch.finish_loop(output, {});
+        after_loop);
+      scratch.finish_loop(after_loop, {});
     }
     fe_correction.zero_out_ghost_values();
 
@@ -7529,6 +7573,71 @@ private:
     else
       AssertThrow(false, ExcMessage("Degree " + std::to_string(degree) + " not instantiated"));
   }
+
+  // The arguments of the block update of vmult_scratch_with_block_update()
+  struct BlockUpdate
+  {
+    const VectorType & rhs;
+    VectorType &       target;
+    Number             factor;
+  };
+
+  // Block-Jacobi update of vmult_scratch_with_block_update() on the cell
+  // batch 'cell' with the product A src on its cells in 'product' (layout
+  // of read_cell_dofs()): pass the product to 'after_loop', in one range if
+  // the cells of the batch are contiguous, and then add factor * P^{-1}
+  // (rhs - A src) on the cells into block.target
+  template<typename AfterLoop>
+  void
+  update_cell_block(const unsigned int              cell,
+                    const VectorizedArray<Number> * product,
+                    const AfterLoop &               after_loop,
+                    const BlockUpdate &             block) const
+  {
+    // local copies of the sizes and indices, which are not re-loaded after
+    // the stores through the vector pointers
+    const unsigned int                      n_dofs     = n_dofs_per_cell();
+    const unsigned int                      n_active   = n_active_entries_per_cell_batch(cell);
+    const std::array<unsigned int, n_lanes> indices    = dof_indices[cell];
+    bool                                    contiguous = n_active == n_lanes;
+    for(unsigned int v = 1; v < n_lanes && contiguous; ++v)
+      contiguous = indices[v] == indices[0] + v * n_dofs;
+    if(cell_block_buffer.size() < 2 * n_dofs)
+      cell_block_buffer.resize_fast(2 * n_dofs);
+    VectorizedArray<Number> * residual = cell_block_buffer.data();
+    Number *                  lanes    = &cell_block_buffer[n_dofs][0];
+
+    read_cell_dofs(cell, block.rhs.begin(), residual);
+    for(unsigned int i = 0; i < n_dofs; ++i)
+      residual[i] -= product[i];
+
+    // the product of each lane contiguously for 'after_loop'
+    std::array<unsigned int, n_lanes> offsets;
+    for(unsigned int v = 0; v < n_lanes; ++v)
+      offsets[v] = v * n_dofs;
+    vectorized_transpose_and_store(false, n_dofs, product, offsets.data(), lanes);
+    if(contiguous)
+      after_loop(indices[0], indices[0] + n_lanes * n_dofs, lanes);
+    else
+      for(unsigned int v = 0; v < n_active; ++v)
+        after_loop(indices[v], indices[v] + n_dofs, lanes + v * n_dofs);
+
+    apply_block_inverse_cell(cell, residual);
+    const VectorizedArray<Number> factor = block.factor;
+    for(unsigned int i = 0; i < n_dofs; ++i)
+      residual[i] *= factor;
+    Number * target = block.target.begin();
+    if(n_active == n_lanes)
+      vectorized_transpose_and_store(true, n_dofs, residual, indices.data(), target);
+    else
+      for(unsigned int v = 0; v < n_active; ++v)
+        for(unsigned int i = 0; i < n_dofs; ++i)
+          target[indices[v] + i] += residual[i][v];
+  }
+
+  // cell values of the residual and the product in the lanes in
+  // update_cell_block()
+  mutable AlignedVector<VectorizedArray<Number>> cell_block_buffer;
 
   // Apply the operator on a cell batch like do_cell_operation() and pass
   // the result in the layout of read_cell_dofs() to cell_function
