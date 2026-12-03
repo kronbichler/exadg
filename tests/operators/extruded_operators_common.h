@@ -233,8 +233,7 @@ check_chebyshev(dealii::ConditionalOStream &      pcout,
     data_dealii;
   data_dealii.preconditioner               = std::make_shared<PreconditionerType>();
   data_dealii.preconditioner->get_vector() = inverse_diagonal;
-  if constexpr(std::is_same_v<Number, float>)
-    ExaDG::round_to_bf16(data_dealii.preconditioner->get_vector(), data.preconditioner_bf16);
+  data.set_inverse_diagonal(data_dealii.preconditioner);
   data_dealii.degree              = 4;
   data_dealii.smoothing_range     = 20.;
   data_dealii.max_eigenvalue      = 2.5;
@@ -242,8 +241,6 @@ check_chebyshev(dealii::ConditionalOStream &      pcout,
   dealii::PreconditionChebyshev<Operator, VectorType, PreconditionerType> chebyshev_dealii;
   chebyshev_dealii.initialize(op, data_dealii);
 
-  if constexpr(!std::is_same_v<Number, float>)
-    data.preconditioner = data_dealii.preconditioner;
   data.degree          = data_dealii.degree;
   data.smoothing_range = data_dealii.smoothing_range;
   data.max_eigenvalue  = data_dealii.max_eigenvalue;
@@ -323,8 +320,7 @@ check_chebyshev_fourth_kind(dealii::ConditionalOStream &      pcout,
     data_dealii;
   data_dealii.preconditioner               = std::make_shared<PreconditionerType>();
   data_dealii.preconditioner->get_vector() = inverse_diagonal;
-  if constexpr(std::is_same_v<Number, float>)
-    ExaDG::round_to_bf16(data_dealii.preconditioner->get_vector(), data.preconditioner_bf16);
+  data.set_inverse_diagonal(data_dealii.preconditioner);
   data_dealii.degree              = 5;
   data_dealii.max_eigenvalue      = 2.5;
   data_dealii.smoothing_range     = 20.;
@@ -335,8 +331,6 @@ check_chebyshev_fourth_kind(dealii::ConditionalOStream &      pcout,
   dealii::PreconditionChebyshev<Operator, VectorType, PreconditionerType> chebyshev_dealii;
   chebyshev_dealii.initialize(op, data_dealii);
 
-  if constexpr(!std::is_same_v<Number, float>)
-    data.preconditioner = data_dealii.preconditioner;
   data.degree          = data_dealii.degree;
   data.smoothing_range = data_dealii.smoothing_range;
   data.max_eigenvalue  = data_dealii.max_eigenvalue;
@@ -433,7 +427,7 @@ struct BlockInverseFE
   void
   vmult(VectorType & dst, const VectorType & src) const
   {
-    op->apply_block_inverse(dst, src);
+    op->apply_block_inverse_basic(dst, src);
   }
   const Operator * op;
 };
@@ -485,8 +479,8 @@ check_block_inverse_fe(dealii::ConditionalOStream & pcout,
     u.local_element(i) = 0;
     v.local_element(i) = 0;
   }
-  op.apply_block_inverse(inverse_u, u);
-  op.apply_block_inverse(inverse_v, v);
+  op.apply_block_inverse_basic(inverse_u, u);
+  op.apply_block_inverse_basic(inverse_v, v);
   const double uv = inverse_u * v;
   const double vu = inverse_v * u;
   print_check(pcout,
@@ -507,7 +501,7 @@ check_block_inverse_fe(dealii::ConditionalOStream & pcout,
       u                  = 0;
       for(unsigned int i = 0; i < indices.size(); ++i)
         u.local_element(indices[i]) = std::sin(1. + i);
-      op.apply_block_inverse(inverse_u, u);
+      op.apply_block_inverse_basic(inverse_u, u);
       op.vmult(v, inverse_u);
       for(const unsigned int i : indices)
       {
@@ -552,8 +546,9 @@ check_block_inverse_fe(dealii::ConditionalOStream & pcout,
 
     typename Scratch::AdditionalData data;
     data.polynomial_type       = type;
+    data.preconditioner_type   = Scratch::PreconditionerType::global;
     data.global_preconditioner = [&op](VectorType & dst, const VectorType & src) {
-      op.apply_block_inverse(dst, src);
+      op.apply_block_inverse_basic(dst, src);
     };
     data.degree          = data_dealii.degree;
     data.smoothing_range = data_dealii.smoothing_range;
@@ -596,7 +591,7 @@ struct BlockInverseVectorizedFE
   void
   vmult(VectorType & dst, const VectorType & src) const
   {
-    op->apply_block_inverse_vectorized(dst, src);
+    op->apply_block_inverse(dst, src);
   }
   const Operator * op;
 };
@@ -624,8 +619,8 @@ check_embedded_block_inverse_fe(dealii::ConditionalOStream & pcout, const Operat
     u.local_element(i) = 0;
   if(dealii::Utilities::MPI::n_mpi_processes(u.get_mpi_communicator()) == 1)
   {
-    op.apply_block_inverse(reference, u);
-    op.apply_block_inverse_vectorized(result, u);
+    op.apply_block_inverse_basic(reference, u);
+    op.apply_block_inverse(result, u);
     result -= reference;
     print_check(pcout,
                 "vectorized vs. basic block inverse",
@@ -641,8 +636,8 @@ check_embedded_block_inverse_fe(dealii::ConditionalOStream & pcout, const Operat
     fill_vector(v, 4);
     for(const unsigned int i : op.get_matrix_free().get_constrained_dofs())
       v.local_element(i) = 0;
-    op.apply_block_inverse_vectorized(inverse_u, u);
-    op.apply_block_inverse_vectorized(inverse_v, v);
+    op.apply_block_inverse(inverse_u, u);
+    op.apply_block_inverse(inverse_v, v);
     const double uv = inverse_u * v;
     const double vu = inverse_v * u;
     print_check(pcout,
@@ -683,11 +678,11 @@ check_embedded_block_inverse_fe(dealii::ConditionalOStream & pcout, const Operat
     chebyshev_dealii.initialize(op, data_dealii);
 
     typename Scratch::AdditionalData data;
-    data.polynomial_type            = type;
-    data.use_embedded_block_inverse = true;
-    data.degree                     = data_dealii.degree;
-    data.smoothing_range            = data_dealii.smoothing_range;
-    data.max_eigenvalue             = data_dealii.max_eigenvalue;
+    data.polynomial_type     = type;
+    data.preconditioner_type = Scratch::PreconditionerType::block_embedded;
+    data.degree              = data_dealii.degree;
+    data.smoothing_range     = data_dealii.smoothing_range;
+    data.max_eigenvalue      = data_dealii.max_eigenvalue;
     Scratch chebyshev;
     chebyshev.initialize(op, data);
 
@@ -805,8 +800,8 @@ check_eliminated_constraints(dealii::ConditionalOStream &                   pcou
           << ": " << (supported ? "OK" : "FAILED") << std::endl;
     if(supported)
     {
-      reference.apply_block_inverse_vectorized(dst_ref, src_ref);
-      op.apply_block_inverse_vectorized(dst, src);
+      reference.apply_block_inverse(dst_ref, src_ref);
+      op.apply_block_inverse(dst, src);
       compare("vectorized block inverse", dst, dst_ref);
     }
   }

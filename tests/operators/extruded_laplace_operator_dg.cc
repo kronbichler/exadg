@@ -113,11 +113,11 @@ check_chebyshev_block_inverse(dealii::ConditionalOStream & pcout, const Operator
     chebyshev_dealii.initialize(op, data_dealii);
 
     typename Scratch::AdditionalData data;
-    data.polynomial_type            = type;
-    data.use_embedded_block_inverse = true;
-    data.degree                     = data_dealii.degree;
-    data.smoothing_range            = data_dealii.smoothing_range;
-    data.max_eigenvalue             = data_dealii.max_eigenvalue;
+    data.polynomial_type     = type;
+    data.preconditioner_type = Scratch::PreconditionerType::block_embedded;
+    data.degree              = data_dealii.degree;
+    data.smoothing_range     = data_dealii.smoothing_range;
+    data.max_eigenvalue      = data_dealii.max_eigenvalue;
     Scratch chebyshev;
     chebyshev.initialize(op, data);
 

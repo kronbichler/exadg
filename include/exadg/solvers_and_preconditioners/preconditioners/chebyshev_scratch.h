@@ -90,7 +90,7 @@ struct has_block_update : std::false_type
 template<typename OperatorType>
 struct has_block_update<
   OperatorType,
-  std::void_t<decltype(std::declval<const OperatorType &>().apply_block_inverse_vectorized(
+  std::void_t<decltype(std::declval<const OperatorType &>().apply_block_inverse(
     std::declval<typename OperatorType::VectorType &>(),
     std::declval<const typename OperatorType::VectorType &>()))>> : std::true_type
 {
@@ -293,8 +293,8 @@ with_constants(const F & f, const bool flag, const Flags... flags)
  * vectors and avoids the global temporary vector holding the result of the
  * matrix-vector product.
  *
- * With a block-Jacobi preconditioner (AdditionalData::
- * use_embedded_block_inverse), the update is split between 'after_loop',
+ * With a block-Jacobi preconditioner (PreconditionerType::block_embedded),
+ * the update is split between 'after_loop',
  * which computes the part of the new iterate without the preconditioned
  * residual, and the operator, which adds the preconditioned residual on
  * each block once the product is complete there.
@@ -308,20 +308,54 @@ public:
 
   using PolynomialType = ChebyshevPolynomialType;
 
+  // The preconditioner P of the iteration
+  enum class PreconditionerType
+  {
+    // point Jacobi with the inverse diagonal in AdditionalData::preconditioner
+    diagonal,
+
+    // point Jacobi with the inverse diagonal in BF16 format in
+    // AdditionalData::preconditioner_bf16 (only for float)
+    diagonal_bf16,
+
+    // block Jacobi embedded in the cell loop of the operator, which
+    // provides
+    //   vmult_scratch_with_block_update(src, after_loop, rhs, residual,
+    //                                   target, factor),
+    // which passes the product to 'after_loop' like vmult_scratch() and adds
+    // factor * P^{-1} (rhs - A src) into target on each block once the
+    // product is complete there, get_block_residual_chunks(), and
+    // apply_block_inverse(dst, src) on whole vectors, see LaplaceOperatorFE
+    // (cells or patches) and LaplaceOperatorDG. The update in 'after_loop'
+    // then stores the part of the new iterate without the preconditioned
+    // residual, and the residual for the chunks the operator needs after
+    // the loop. The optimized fourth kind is not available.
+    block_embedded,
+
+    // AdditionalData::global_preconditioner applied on whole vectors, used
+    // with the plain vector-based Chebyshev iteration with the operator's
+    // vmult(): a basic variant for assessing preconditioners, without the
+    // scratch layout and without step_with_first_product() or the optimized
+    // fourth kind
+    global
+  };
+
   struct AdditionalData
   {
     PolynomialType polynomial_type = PolynomialType::first_kind;
 
-    // inverse of the diagonal; if not set, the iteration uses
-    // 'preconditioner_bf16' instead
+    PreconditionerType preconditioner_type = PreconditionerType::diagonal;
+
+    // inverse of the diagonal for PreconditionerType::diagonal
     std::shared_ptr<dealii::DiagonalMatrix<VectorType>> preconditioner;
 
-    // inverse of the diagonal in BF16 format (only for float), see
-    // round_to_bf16(), with one entry per locally owned index. The choice
-    // between the two formats depends on 'preconditioner' only, not on the
-    // size of this field, which is empty on processes without locally owned
-    // indices.
+    // inverse of the diagonal in BF16 format for
+    // PreconditionerType::diagonal_bf16, see round_to_bf16(), with one entry
+    // per locally owned index
     dealii::AlignedVector<std::uint16_t> preconditioner_bf16;
+
+    // the preconditioner dst = P^{-1} src for PreconditionerType::global
+    std::function<void(VectorType &, const VectorType &)> global_preconditioner;
 
     // upper bound of the eigenvalues of the preconditioned matrix
     double max_eigenvalue = 1.;
@@ -332,69 +366,102 @@ public:
     // number of matrix-vector products and preconditioner applications
     unsigned int degree = 1;
 
-    // If set, a preconditioner dst = P^{-1} src applied on whole vectors,
-    // used with the plain vector-based Chebyshev iteration with the
-    // operator's vmult(): a basic variant for assessing preconditioners,
-    // without the scratch layout and without step_with_first_product() or
-    // the optimized fourth kind
-    std::function<void(VectorType &, const VectorType &)> global_preconditioner;
+    // Select point Jacobi with the given inverse diagonal: for float in
+    // BF16 format, with the entries of 'inverse_diagonal' rounded to the
+    // same values (see round_to_bf16()), so that 'preconditioner' describes
+    // the same preconditioner until initialize() releases it, e.g. for an
+    // eigenvalue estimate with Preconditioner
+    void
+    set_inverse_diagonal(
+      const std::shared_ptr<dealii::DiagonalMatrix<VectorType>> & inverse_diagonal)
+    {
+      preconditioner = inverse_diagonal;
+      if constexpr(std::is_same_v<Number, float>)
+      {
+        round_to_bf16(preconditioner->get_vector(), preconditioner_bf16);
+        preconditioner_type = PreconditionerType::diagonal_bf16;
+      }
+      else
+        preconditioner_type = PreconditionerType::diagonal;
+    }
+  };
 
-    // Use the block-Jacobi preconditioner embedded in the cell loop of the
-    // operator: the operator provides
-    //   vmult_scratch_with_block_update(src, after_loop, rhs, residual,
-    //                                   target, factor),
-    // which passes the product to 'after_loop' like vmult_scratch() and adds
-    // factor * P^{-1} (rhs - A src) into target on each block once the
-    // product is complete there, get_block_residual_chunks(), and
-    // apply_block_inverse_vectorized(dst, src) on whole vectors, see
-    // LaplaceOperatorFE (cells or patches) and LaplaceOperatorDG. The update
-    // in 'after_loop' then stores the part of the new iterate without the
-    // preconditioned residual, and the residual for the chunks the operator
-    // needs after the loop. Then, 'preconditioner' and 'preconditioner_bf16'
-    // are not used and the optimized fourth kind is not available.
-    bool use_embedded_block_inverse = false;
+  // The preconditioner selected in 'data' applied on whole vectors,
+  // dst = P^{-1} src, e.g. for the eigenvalue estimate with CG before
+  // initialize(). The point-Jacobi variants use 'data.preconditioner', see
+  // AdditionalData::set_inverse_diagonal().
+  struct Preconditioner
+  {
+    void
+    vmult(VectorType & dst, const VectorType & src) const
+    {
+      if(data.preconditioner_type == PreconditionerType::block_embedded)
+      {
+        if constexpr(internal::has_block_update<OperatorType>::value)
+          matrix.apply_block_inverse(dst, src);
+        else
+          AssertThrow(false, dealii::ExcNotImplemented());
+      }
+      else if(data.preconditioner_type == PreconditionerType::global)
+        data.global_preconditioner(dst, src);
+      else
+      {
+        AssertThrow(data.preconditioner.get() != nullptr,
+                    dealii::ExcMessage("Point Jacobi needs the inverse diagonal in "
+                                       "AdditionalData::preconditioner"));
+        data.preconditioner->vmult(dst, src);
+      }
+    }
+
+    const OperatorType &   matrix;
+    const AdditionalData & data;
   };
 
   void
   initialize(const OperatorType & matrix, const AdditionalData & additional_data)
   {
     matrix.initialize_dof_vector(solution_old);
-    // without 'preconditioner', the BF16 diagonal is used, which is only
-    // available for float
-    constexpr bool is_float = std::is_same_v<Number, float>;
-    AssertThrow(additional_data.preconditioner.get() != nullptr || is_float ||
-                  additional_data.global_preconditioner ||
-                  additional_data.use_embedded_block_inverse,
-                dealii::ExcMessage("Chebyshev iteration needs a preconditioner"));
     global_residual.reinit(0);
     global_update.reinit(0);
     store_block_residual = false;
-    if(additional_data.use_embedded_block_inverse)
+    switch(additional_data.preconditioner_type)
     {
-      if constexpr(internal::has_block_update<OperatorType>::value)
-      {
+      case PreconditionerType::diagonal:
+        AssertThrow(additional_data.preconditioner.get() != nullptr,
+                    dealii::ExcMessage("Point Jacobi needs the inverse diagonal"));
+        break;
+      case PreconditionerType::diagonal_bf16:
+        // the BF16 entries may be filled after initialize(), see apply_point()
+        AssertThrow((std::is_same_v<Number, float>),
+                    dealii::ExcMessage("The BF16 diagonal is only available for float"));
+        break;
+      case PreconditionerType::block_embedded:
+        if constexpr(internal::has_block_update<OperatorType>::value)
+        {
+          AssertThrow(additional_data.polynomial_type != PolynomialType::fourth_kind_optimized,
+                      dealii::ExcNotImplemented(
+                        "Optimized fourth kind with the embedded block inverse"));
+          // the residual vector is only needed if the operator reads it
+          // after the loop
+          const std::vector<unsigned char> & flags = matrix.get_block_residual_chunks();
+          store_block_residual =
+            std::any_of(flags.begin(), flags.end(), [](const unsigned char f) { return f != 0; });
+          if(store_block_residual)
+            matrix.initialize_dof_vector(global_residual);
+        }
+        else
+          AssertThrow(
+            false, dealii::ExcMessage("The operator does not provide an embedded block inverse"));
+        break;
+      case PreconditionerType::global:
+        AssertThrow(additional_data.global_preconditioner,
+                    dealii::ExcMessage("No global preconditioner given"));
         AssertThrow(additional_data.polynomial_type != PolynomialType::fourth_kind_optimized,
                     dealii::ExcNotImplemented(
-                      "Optimized fourth kind with the embedded block inverse"));
-        // the residual vector is only needed if the operator reads it after
-        // the loop
-        const std::vector<unsigned char> & flags = matrix.get_block_residual_chunks();
-        store_block_residual =
-          std::any_of(flags.begin(), flags.end(), [](const unsigned char f) { return f != 0; });
-        if(store_block_residual)
-          matrix.initialize_dof_vector(global_residual);
-      }
-      else
-        AssertThrow(false,
-                    dealii::ExcMessage("The operator does not provide an embedded block inverse"));
-    }
-    if(additional_data.global_preconditioner)
-    {
-      AssertThrow(additional_data.polynomial_type != PolynomialType::fourth_kind_optimized,
-                  dealii::ExcNotImplemented(
-                    "Optimized fourth kind with the global preconditioner"));
-      matrix.initialize_dof_vector(global_residual);
-      matrix.initialize_dof_vector(global_update);
+                      "Optimized fourth kind with the global preconditioner"));
+        matrix.initialize_dof_vector(global_residual);
+        matrix.initialize_dof_vector(global_update);
+        break;
     }
     // solution_old may hold the source vector of the last product, which
     // other processes may still read
@@ -403,6 +470,13 @@ public:
         this->matrix->wait_until_source_vector_free();
     this->matrix = &matrix;
     data         = additional_data;
+    // keep only the data of the selected preconditioner
+    if(data.preconditioner_type != PreconditionerType::diagonal)
+      data.preconditioner.reset();
+    if(data.preconditioner_type != PreconditionerType::diagonal_bf16)
+      data.preconditioner_bf16.clear();
+    if(data.preconditioner_type != PreconditionerType::global)
+      data.global_preconditioner = nullptr;
     if(data.polynomial_type == PolynomialType::fourth_kind_optimized)
     {
       AssertThrow(data.degree <= max_optimized_degree,
@@ -554,7 +628,7 @@ public:
   // in place of matrix.vmult_scratch(solution, after_loop), and
   //   first_product(after_loop, rhs, residual, target, factor)
   // in place of matrix.vmult_scratch_with_block_update(solution, ...) with
-  // 'use_embedded_block_inverse'. It must behave like the respective
+  // PreconditionerType::block_embedded. It must behave like the respective
   // product and leave the final content of the entries of solution passed
   // to 'after_loop', which is the initial guess of the iteration.
   template<typename FirstProduct>
@@ -711,22 +785,21 @@ private:
     constexpr bool has_first_product = !std::is_same_v<FirstProduct, std::nullptr_t>;
     if constexpr(has_first_product)
       AssertThrow(!zero_initial_guess, dealii::ExcNotImplemented());
-    if(data.use_embedded_block_inverse)
+    switch(data.preconditioner_type)
     {
-      if constexpr(internal::has_block_update<OperatorType>::value)
-        return apply_block(zero_initial_guess, solution, rhs, compute_final_norm, first_product);
-      else
-        AssertThrow(false, dealii::ExcNotImplemented());
+      case PreconditionerType::diagonal:
+      case PreconditionerType::diagonal_bf16:
+        return apply_point(zero_initial_guess, solution, rhs, compute_final_norm, first_product);
+      case PreconditionerType::block_embedded:
+        if constexpr(internal::has_block_update<OperatorType>::value)
+          return apply_block(zero_initial_guess, solution, rhs, compute_final_norm, first_product);
+        break;
+      case PreconditionerType::global:
+        if constexpr(!has_first_product)
+          return apply_global(zero_initial_guess, solution, rhs, compute_final_norm);
+        break;
     }
-    else if(data.global_preconditioner)
-    {
-      if constexpr(!has_first_product)
-        return apply_global(zero_initial_guess, solution, rhs, compute_final_norm);
-      else
-        AssertThrow(false, dealii::ExcNotImplemented());
-    }
-    else
-      return apply_point(zero_initial_guess, solution, rhs, compute_final_norm, first_product);
+    AssertThrow(false, dealii::ExcNotImplemented());
     return 0.;
   }
 
@@ -864,7 +937,7 @@ private:
     update_data.diagonal_bf16   = data.preconditioner_bf16.data();
     update_data.accumulated     = accumulated_update.begin();
     const unsigned int n_owned  = solution.locally_owned_size();
-    const bool         use_bf16 = update_data.diagonal == nullptr;
+    const bool         use_bf16 = data.preconditioner_type == PreconditionerType::diagonal_bf16;
     AssertThrow(!use_bf16 || data.preconditioner_bf16.size() == n_owned,
                 dealii::ExcMessage("The BF16 diagonal has " +
                                    std::to_string(data.preconditioner_bf16.size()) +
@@ -988,7 +1061,7 @@ private:
       compute_final_norm,
       rhs,
       [&](const Number factor) {
-        matrix->apply_block_inverse_vectorized(solution, rhs);
+        matrix->apply_block_inverse(solution, rhs);
         solution *= factor;
       },
       [&](const Step & step) { return iterate_block(step, solution, rhs, first_product); });

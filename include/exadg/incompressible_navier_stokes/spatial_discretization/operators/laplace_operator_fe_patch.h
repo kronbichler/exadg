@@ -405,11 +405,12 @@ public:
     return cell_level_index;
   }
 
-  // all zero: the residual is never needed after the loop
+  // none: the residual is never needed after the loop
   const std::vector<unsigned char> &
   get_block_residual_chunks() const
   {
-    return block_residual_chunks;
+    static const std::vector<unsigned char> none;
+    return none;
   }
 
   // Ghost update of the entries read by the cells (the small set), into
@@ -1338,7 +1339,6 @@ private:
   std::vector<Batch>                             batches;
   std::vector<ndarray<unsigned int, n_lanes, 2>> cell_level_index;
   std::vector<unsigned int>                      mf_to_patch;
-  std::vector<unsigned char>                     block_residual_chunks;
 
   // vectors: locally owned entries, ghost range of the larger set, and the
   // ranges of the small set within it
@@ -1711,7 +1711,6 @@ PatchLayoutFE<dim, Number>::do_setup(const MatrixFree<dim, Number> &            
       mf_position[key(c)]         = {cell, v};
       mf_to_patch[cell * L + v]   = lc.batch * L + lc.lane;
     }
-  block_residual_chunks.assign(n_owned + 1, 0);
 
   // geometry of the patch batches from the mapping data of the cells
   matrix_free    = &mf;

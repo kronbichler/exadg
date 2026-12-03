@@ -56,7 +56,7 @@ struct PatchBlockInverse
   void
   vmult(VectorType & dst, const VectorType & src) const
   {
-    op->apply_block_inverse_vectorized(dst, src);
+    op->apply_block_inverse(dst, src);
   }
   const Operator * op;
 };
@@ -185,8 +185,8 @@ test(const unsigned int n_refinements, const bool shared_memory = false)
     VectorType y, y_patch;
     reference.initialize_dof_vector(y);
     op.initialize_dof_vector(y_patch);
-    reference.apply_block_inverse(y, b);
-    op.apply_block_inverse_vectorized(y_patch, b_patch);
+    reference.apply_block_inverse_basic(y, b);
+    op.apply_block_inverse(y_patch, b_patch);
     compare("block inverse", to_mf(y_patch), y);
   }
 
@@ -214,11 +214,11 @@ test(const unsigned int n_refinements, const bool shared_memory = false)
       chebyshev_dealii.initialize(op, data_dealii);
 
       typename Scratch::AdditionalData data;
-      data.polynomial_type            = type;
-      data.use_embedded_block_inverse = true;
-      data.degree                     = data_dealii.degree;
-      data.smoothing_range            = data_dealii.smoothing_range;
-      data.max_eigenvalue             = data_dealii.max_eigenvalue;
+      data.polynomial_type     = type;
+      data.preconditioner_type = Scratch::PreconditionerType::block_embedded;
+      data.degree              = data_dealii.degree;
+      data.smoothing_range     = data_dealii.smoothing_range;
+      data.max_eigenvalue      = data_dealii.max_eigenvalue;
       Scratch chebyshev;
       chebyshev.initialize(op, data);
 

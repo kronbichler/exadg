@@ -1677,6 +1677,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
           // filled before each solve, so we do not set the preconditioner
           // here
           typename ChebyshevSolver::AdditionalData chebyshev_data;
+          chebyshev_data.preconditioner_type = ChebyshevSolver::PreconditionerType::diagonal_bf16;
 
           // the actual interval and degree will be set before each solve
           chebyshev_data.max_eigenvalue  = momentum_sliding_max_eigenvalue;

@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -74,6 +75,14 @@ namespace ExaDG
  * contributions from other processes in the compress step (and the chunks
  * of entities overlapping with those) get a slot for the whole loop after
  * the pool, followed by the ghost range of the vector.
+ *
+ * The slots of the pool are zeroed before the first write, unless the
+ * operator overwrites the entity in its first write: the operator may
+ * assign each write of an entity to a group, i.e., a store operation that
+ * writes all entities of the group in the cell batch together, see
+ * EntityFunction. If all entities of a group are written for the first
+ * time there, the group stores its values instead of adding them, see
+ * get_overwrite_groups(), and the entities need not be zeroed.
  */
 template<typename Number>
 class ScratchMatrixVectorProduct
@@ -88,8 +97,32 @@ public:
   static constexpr unsigned int chunk_size = 16;
 
   // Function adding an entity with the given first index and length,
-  // called for all entities written by a cell batch
-  using EntityFunction = std::function<void(const unsigned int, const unsigned int)>;
+  // called for all entities written by a cell batch. The optional 'group'
+  // (less than 32) identifies the store operation of the cell batch
+  // writing the entity, where the groups of a cell batch are written in
+  // increasing order and the entities without group (the default) are
+  // written in any order. Entities without group are always added to the
+  // scratch array, so they are zeroed before their first write.
+  class EntityFunction
+  {
+  public:
+    EntityFunction(
+      std::function<void(const unsigned int, const unsigned int, const unsigned int)> function)
+      : function(std::move(function))
+    {
+    }
+
+    void
+    operator()(const unsigned int index,
+               const unsigned int length,
+               const unsigned int group = dealii::numbers::invalid_unsigned_int) const
+    {
+      function(index, length, group);
+    }
+
+  private:
+    std::function<void(const unsigned int, const unsigned int, const unsigned int)> function;
+  };
 
   // Minimal interface of a vector on the scratch array as used by
   // functions writing into vectors via local_element() and begin()
@@ -198,6 +231,18 @@ public:
   get_sizes() const
   {
     return {{layout.pool_size, layout.mpi_size, layout.size}};
+  }
+
+  // Groups (see EntityFunction) of the cell batch 'cell' whose entities are
+  // all written for the first time in that group, as a bit mask: these
+  // groups must store their values into the scratch array, whereas all
+  // other groups add to it. The entities overwritten in their first write
+  // are not zeroed.
+  std::uint32_t
+  get_overwrite_groups(const unsigned int cell) const
+  {
+    AssertIndexRange(cell, layout.overwrite_groups.size());
+    return layout.overwrite_groups[cell];
   }
 
   // Release the data only needed for scratch_index()
@@ -420,6 +465,9 @@ private:
     std::vector<unsigned int>                          zero_list_index;
     std::vector<std::pair<unsigned int, unsigned int>> zero_list;
 
+    // per cell batch, see get_overwrite_groups()
+    std::vector<std::uint32_t> overwrite_groups;
+
     // ranges of entries in the slots of entities copied into the staging
     // slots of chunks after the cell batch with the given index, stored as
     // source offset, destination offset and length
@@ -487,29 +535,78 @@ ScratchMatrixVectorProduct<Number>::reinit(
   const unsigned int n_ghost  = compress_ghosts ? partitioner->n_ghost_indices() : 0;
   const unsigned int n_chunks = (n_owned + chunk - 1) / chunk;
 
-  // first and last write of each entity, indexed by its first index
+  // first and last write of each entity, indexed by its first index, and
+  // the group of the first write (invalid if the entity is written without
+  // group in the cell batch of the first write), also for the ghost
+  // entities, indexed after the locally owned ones
   std::vector<unsigned int> first_write(n_owned, invalid), last_write(n_owned, invalid);
+  std::vector<unsigned int> first_group(n_owned + n_ghost, invalid);
+  std::vector<unsigned int> ghost_first_write(n_ghost, invalid);
   std::vector<unsigned int> entity_length(n_owned, 0);
   std::vector<unsigned int> entities;
   for(unsigned int cell = 0; cell < n_cell_batches; ++cell)
-    for_each_entity(cell, [&](const unsigned int idx, const unsigned int length) {
-      if(idx == invalid)
-        return;
-      if(idx >= n_owned)
-      {
-        AssertThrow(compress_ghosts, ExcMessage("Write into ghost entity without compress"));
-        return;
-      }
-      if(first_write[idx] == invalid)
-      {
-        AssertThrow(length > 0 && idx + length <= n_owned, ExcInternalError());
-        first_write[idx]   = cell;
-        entity_length[idx] = length;
-        entities.push_back(idx);
-      }
-      AssertThrow(entity_length[idx] == length, ExcMessage("Inconsistent entity length"));
-      last_write[idx] = cell;
-    });
+    for_each_entity(
+      cell,
+      EntityFunction(
+        [&](const unsigned int idx, const unsigned int length, const unsigned int group) {
+          if(idx == invalid)
+            return;
+          AssertThrow(group == invalid || group < 32, ExcMessage("Group must be less than 32"));
+          unsigned int * first_cell = nullptr;
+          if(idx >= n_owned)
+          {
+            AssertThrow(compress_ghosts, ExcMessage("Write into ghost entity without compress"));
+            first_cell = &ghost_first_write[idx - n_owned];
+          }
+          else
+          {
+            first_cell = &first_write[idx];
+            if(*first_cell == invalid)
+            {
+              AssertThrow(length > 0 && idx + length <= n_owned, ExcInternalError());
+              entity_length[idx] = length;
+              entities.push_back(idx);
+            }
+            AssertThrow(entity_length[idx] == length, ExcMessage("Inconsistent entity length"));
+            last_write[idx] = cell;
+          }
+          // the first write within the first cell batch is the one in the
+          // lowest group, with the writes without group in any order
+          unsigned int & first_group_of_entity = first_group[idx];
+          if(*first_cell == invalid)
+          {
+            *first_cell           = cell;
+            first_group_of_entity = group;
+          }
+          else if(*first_cell == cell)
+            first_group_of_entity = (group == invalid || first_group_of_entity == invalid) ?
+                                      invalid :
+                                      std::min(first_group_of_entity, group);
+        }));
+
+  // Groups whose entities are all written for the first time, and whether
+  // each locally owned entity is overwritten in its first write
+  layout = Layout();
+  layout.overwrite_groups.assign(n_cell_batches, 0);
+  for(unsigned int cell = 0; cell < n_cell_batches; ++cell)
+  {
+    std::uint32_t adding = 0;
+    for_each_entity(cell,
+                    EntityFunction(
+                      [&](const unsigned int idx, const unsigned int, const unsigned int group) {
+                        if(idx == invalid || group == invalid)
+                          return;
+                        const unsigned int first_cell =
+                          idx < n_owned ? first_write[idx] : ghost_first_write[idx - n_owned];
+                        if(first_cell != cell || first_group[idx] != group)
+                          adding |= std::uint32_t(1) << group;
+                      }));
+    layout.overwrite_groups[cell] = ~adding;
+  }
+  std::vector<unsigned char> is_overwritten(n_owned, 0);
+  for(const unsigned int idx : entities)
+    is_overwritten[idx] = first_group[idx] != invalid &&
+                          ((layout.overwrite_groups[first_write[idx]] >> first_group[idx]) & 1);
 
   // Merge entities adjacent in the vector with the same first and last
   // write into a single entity, e.g. the cells of a cell batch for DG
@@ -526,6 +623,7 @@ ScratchMatrixVectorProduct<Number>::reinit(
          first_write[parent] == first_write[idx] && last_write[parent] == last_write[idx])
       {
         entity_length[parent] += entity_length[idx];
+        is_overwritten[parent] &= is_overwritten[idx];
         merged_entities.emplace_back(idx, parent);
       }
       else
@@ -754,7 +852,6 @@ ScratchMatrixVectorProduct<Number>::reinit(
                      entity_offset[chunk_entities[j - 1]] - chunk_entities[j - 1]);
     return contiguous;
   };
-  layout = Layout();
   for(bool added_staging = true; added_staging;)
   {
     layout.pool_size = allocate();
@@ -804,12 +901,27 @@ ScratchMatrixVectorProduct<Number>::reinit(
 
   // ranges to zero before the cell batches, merging adjacent ranges
   std::vector<std::vector<std::pair<unsigned int, unsigned int>>> zero_ranges(n_cell_batches);
+  // The staging slots are completely written by the contained entities,
+  // the copies of the parts of the other entities and the gaps, so they
+  // need zeroing only for the contained entities added in their first
+  // write, and the ranges of gaps otherwise, as the operator may not set
+  // the gaps.
   for(const unsigned int idx : entities)
-    if(!is_mpi[idx] && !is_contained(idx))
+    if(!is_mpi[idx] && !is_contained(idx) && !is_overwritten[idx])
       zero_ranges[first_write[idx]].emplace_back(entity_offset[idx], entity_length[idx]);
+  std::vector<unsigned char> staging_all_overwritten(n_chunks, 1);
+  for(const unsigned int idx : entities)
+    if(!is_mpi[idx] && is_contained(idx) && !is_overwritten[idx])
+      staging_all_overwritten[first_chunk(idx)] = 0;
   for(unsigned int c = 0; c < n_chunks; ++c)
-    if(needs_staging[c])
+    if(needs_staging[c] && !staging_all_overwritten[c])
       zero_ranges[chunk_staging_start[c]].emplace_back(staging[c], chunk);
+  for(const auto & [begin, end] : gaps)
+  {
+    const unsigned int c = begin / chunk;
+    if(!chunk_is_mpi[c] && staging_all_overwritten[c])
+      zero_ranges[chunk_staging_start[c]].emplace_back(staging[c] + begin % chunk, end - begin);
+  }
   layout.zero_list_index.resize(n_cell_batches + 1);
   for(unsigned int cell = 0; cell < n_cell_batches; ++cell)
   {

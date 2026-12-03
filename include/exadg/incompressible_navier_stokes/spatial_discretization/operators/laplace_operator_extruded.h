@@ -2833,11 +2833,12 @@ public:
     return block_residual_chunks;
   }
 
-  // Apply the vectorized block-Jacobi preconditioner dst = P^{-1} src on
-  // whole vectors. Entries not part of any block or leftover, i.e.,
-  // constrained ones, are set to zero.
+  // Apply the vectorized block-Jacobi preconditioner of
+  // setup_block_batches(), dst = P^{-1} src, on whole vectors, as used by
+  // the embedded block inverse of PreconditionChebyshevScratch. Entries not
+  // part of any block or leftover, i.e., constrained ones, are set to zero.
   void
-  apply_block_inverse_vectorized(VectorType & dst, const VectorType & src) const
+  apply_block_inverse(VectorType & dst, const VectorType & src) const
   {
     Assert(has_block_batches(), ExcMessage("Call setup_block_batches() first"));
     if(patch)
@@ -2920,10 +2921,11 @@ public:
                                          block_start[block + 1] - block_start[block]);
   }
 
-  // Apply the block-Jacobi preconditioner dst = P^{-1} src. Entries that are
-  // not part of any block, i.e., constrained ones, are set to zero.
+  // Apply the basic block-Jacobi preconditioner of setup_block_inverse() or
+  // setup_patch_block_inverse(), dst = P^{-1} src. Entries that are not
+  // part of any block, i.e., constrained ones, are set to zero.
   void
-  apply_block_inverse(VectorType & dst, const VectorType & src) const
+  apply_block_inverse_basic(VectorType & dst, const VectorType & src) const
   {
     Assert(has_block_inverse(), ExcMessage("Call setup_block_inverse() first"));
     const bool src_has_ghosts = src.has_ghost_elements();
@@ -5389,14 +5391,6 @@ public:
     }
   }
 
-  // The block-Jacobi preconditioner on whole vectors, under the name of the
-  // interface of the embedded block inverse of PreconditionChebyshevScratch
-  void
-  apply_block_inverse_vectorized(VectorType & dst, const VectorType & src) const
-  {
-    apply_block_inverse(dst, src);
-  }
-
   // Chunks whose residual vmult_scratch_with_block_update() reads after the
   // loop: none, as the blocks are the cells
   const std::vector<unsigned char> &
@@ -5638,7 +5632,11 @@ public:
     scratch.cell_loop(
       [&](const unsigned int cell, Number * scratch_array) {
         run_pre_list(cell);
-        dispatch_cell_operation(cell, src, scratch_indices[cell], scratch_array);
+        dispatch_cell_operation(cell,
+                                src,
+                                scratch_indices[cell],
+                                scratch_array,
+                                (scratch.get_overwrite_groups(cell) & 1) == 0);
       },
       after_loop);
     scratch.finish_loop(after_loop, {});
@@ -5774,7 +5772,11 @@ public:
       scratch.cell_loop(
         [&](const unsigned int cell, Number * scratch_array) {
           run_prolongation_list(cell);
-          dispatch_cell_operation(cell, src, scratch_indices[cell], scratch_array);
+          dispatch_cell_operation(cell,
+                                  src,
+                                  scratch_indices[cell],
+                                  scratch_array,
+                                  (scratch.get_overwrite_groups(cell) & 1) == 0);
         },
         after_loop);
       scratch.finish_loop(after_loop, {});
@@ -5857,7 +5859,11 @@ public:
       scratch.cell_loop(
         [&](const unsigned int cell, Number * scratch_array) {
           run_prolongation(cell);
-          dispatch_cell_operation(cell, src, scratch_indices[cell], scratch_array);
+          dispatch_cell_operation(cell,
+                                  src,
+                                  scratch_indices[cell],
+                                  scratch_array,
+                                  (scratch.get_overwrite_groups(cell) & 1) == 0);
         },
         after_loop);
       scratch.finish_loop(after_loop, {});
@@ -6712,7 +6718,8 @@ private:
   integrate_cell_scatter(const dealii::ndarray<unsigned int, n_lanes> & dof_indices,
                          const unsigned int                             n_filled_lanes,
                          VectorizedArray<Number> *                      quad_values,
-                         Number *                                       dst_vector) const
+                         Number *                                       dst_vector,
+                         const bool                                     add = true) const
   {
     constexpr unsigned int  dofs_per_plane = nn * nn;
     constexpr unsigned int  n_points_2d    = n_points_1d * n_points_1d;
@@ -6727,17 +6734,13 @@ private:
       {
         for(unsigned int i_z = 0; i_z < (dim > 2 ? nn : 1); ++i_z)
         {
-          VectorizedArray<Number> * in_z = quad_values + i_z * n_points_2d;
-          if(n_filled_lanes == n_lanes)
-            vectorized_transpose_and_store(
-              true, dofs_per_plane, in_z, dof_indices.data(), dst_vector + i_z * dofs_per_plane);
-          else
-            for(unsigned int v = 0; v < n_filled_lanes; ++v)
-            {
-              Number * dst_ptr = dst_vector + dof_indices[v] + i_z * dofs_per_plane;
-              for(unsigned int i = 0; i < dofs_per_plane; ++i)
-                dst_ptr[i] += in_z[i][v];
-            }
+          store_cell_plane(quad_values + i_z * n_points_2d,
+                           dofs_per_plane,
+                           i_z * dofs_per_plane,
+                           dof_indices,
+                           n_filled_lanes,
+                           dst_vector,
+                           add);
         }
         return;
       }
@@ -6781,17 +6784,41 @@ private:
                                                      out_z + i_y * n_points_1d,
                                                      cell_data + i_y * nn);
       }
-      if(n_filled_lanes == n_lanes)
-        vectorized_transpose_and_store(
-          true, dofs_per_plane, cell_data, dof_indices.data(), dst_vector + i_z * dofs_per_plane);
-      else
-        for(unsigned int v = 0; v < n_filled_lanes; ++v)
-        {
-          Number * dst_ptr = dst_vector + dof_indices[v] + i_z * dofs_per_plane;
-          for(unsigned int i = 0; i < dofs_per_plane; ++i)
-            dst_ptr[i] += cell_data[i][v];
-        }
+      store_cell_plane(cell_data,
+                       dofs_per_plane,
+                       i_z * dofs_per_plane,
+                       dof_indices,
+                       n_filled_lanes,
+                       dst_vector,
+                       add);
     }
+  }
+
+  // Add the 'n_entries' values per lane in 'in' into 'dst_vector' at the
+  // cell dofs of the filled lanes, starting at 'offset' relative to the index
+  // of the lane, or store them if 'add' is false
+  static DEAL_II_ALWAYS_INLINE void
+  store_cell_plane(const VectorizedArray<Number> *                in,
+                   const unsigned int                             n_entries,
+                   const unsigned int                             offset,
+                   const dealii::ndarray<unsigned int, n_lanes> & dof_indices,
+                   const unsigned int                             n_filled_lanes,
+                   Number *                                       dst_vector,
+                   const bool                                     add)
+  {
+    if(n_filled_lanes == n_lanes)
+      vectorized_transpose_and_store(add, n_entries, in, dof_indices.data(), dst_vector + offset);
+    else
+      for(unsigned int v = 0; v < n_filled_lanes; ++v)
+      {
+        Number * dst_ptr = dst_vector + dof_indices[v] + offset;
+        if(add)
+          for(unsigned int i = 0; i < n_entries; ++i)
+            dst_ptr[i] += in[i][v];
+        else
+          for(unsigned int i = 0; i < n_entries; ++i)
+            dst_ptr[i] = in[i][v];
+      }
   }
 
   template<int nn>
@@ -7435,13 +7462,15 @@ private:
   }
 
   // Apply the operator on a cell batch and add the result into the array
-  // dst at the positions given by dst_indices
+  // dst at the positions given by dst_indices, or store it there if 'add'
+  // is false
   template<int degree>
   void
   do_cell_operation(const unsigned int                        cell,
                     const VectorType &                        src,
                     const std::array<unsigned int, n_lanes> & dst_indices,
-                    Number *                                  dst) const
+                    Number *                                  dst,
+                    const bool                                add = true) const
   {
     constexpr unsigned int n_q_points_1d = degree + 1;
     constexpr unsigned int n_points      = Utilities::pow(n_q_points_1d, dim);
@@ -7461,36 +7490,35 @@ private:
       for(unsigned int f = 0; f < 2 * dim; ++f)
         compute_face<degree, true>(shape_data, src, cell, f, quad_values, out_values);
 
-    integrate_cell_scatter<degree + 1, n_q_points_1d>(dst_indices,
-                                                      n_active_entries_per_cell_batch(cell),
-                                                      out_values,
-                                                      dst);
+    integrate_cell_scatter<degree + 1, n_q_points_1d>(
+      dst_indices, n_active_entries_per_cell_batch(cell), out_values, dst, add);
   }
 
   void
   dispatch_cell_operation(const unsigned int                        cell,
                           const VectorType &                        src,
                           const std::array<unsigned int, n_lanes> & dst_indices,
-                          Number *                                  dst) const
+                          Number *                                  dst,
+                          const bool                                add = true) const
   {
     const unsigned int degree = shape_info.data[0].fe_degree;
     if(degree == 1)
-      do_cell_operation<1>(cell, src, dst_indices, dst);
+      do_cell_operation<1>(cell, src, dst_indices, dst, add);
     else if(degree == 2)
-      do_cell_operation<2>(cell, src, dst_indices, dst);
+      do_cell_operation<2>(cell, src, dst_indices, dst, add);
     else if(degree == 3)
-      do_cell_operation<3>(cell, src, dst_indices, dst);
+      do_cell_operation<3>(cell, src, dst_indices, dst, add);
     else if(degree == 4)
-      do_cell_operation<4>(cell, src, dst_indices, dst);
+      do_cell_operation<4>(cell, src, dst_indices, dst, add);
 #ifndef DEBUG
     else if(degree == 5)
-      do_cell_operation<5>(cell, src, dst_indices, dst);
+      do_cell_operation<5>(cell, src, dst_indices, dst, add);
     else if(degree == 6)
-      do_cell_operation<6>(cell, src, dst_indices, dst);
+      do_cell_operation<6>(cell, src, dst_indices, dst, add);
     else if(degree == 7)
-      do_cell_operation<7>(cell, src, dst_indices, dst);
+      do_cell_operation<7>(cell, src, dst_indices, dst, add);
     else if(degree == 8)
-      do_cell_operation<8>(cell, src, dst_indices, dst);
+      do_cell_operation<8>(cell, src, dst_indices, dst, add);
 #endif
     else
       AssertThrow(false, ExcMessage("Degree " + std::to_string(degree) + " not instantiated"));
@@ -7911,8 +7939,10 @@ private:
       partitioner,
       n_cell_batches,
       [&](const unsigned int cell, const auto & add) {
+        // each cell is written by a single store, which overwrites the
+        // entries, see ScratchMatrixVectorProduct::EntityFunction
         for(unsigned int v = 0; v < n_active_entries_per_cell_batch(cell); ++v)
-          add(dof_indices[cell][v], dofs_per_cell);
+          add(dof_indices[cell][v], dofs_per_cell, 0);
       },
       false);
 

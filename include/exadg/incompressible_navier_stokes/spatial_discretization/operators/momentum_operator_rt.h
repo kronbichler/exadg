@@ -1498,7 +1498,8 @@ public:
       [&](const unsigned int cell, Number * scratch_array) {
         if constexpr(has_before_loop)
           run_pre_list(cell);
-        dispatch_cell_operation(cell, src, scratch_indices[cell], scratch_array);
+        dispatch_cell_operation(
+          cell, src, scratch_indices[cell], scratch_array, scratch.get_overwrite_groups(cell));
       },
       after_loop);
 
@@ -2519,26 +2520,27 @@ private:
   dispatch_cell_operation(const unsigned int                                          cell,
                           const VectorType &                                          src,
                           const dealii::ndarray<unsigned int, 2 * dim + 1, n_lanes> & dst_indices,
-                          Number *                                                    dst) const
+                          Number *                                                    dst,
+                          const std::uint32_t overwrite_groups = 0) const
   {
     const unsigned int degree = shape_info.data[0].fe_degree;
     if(degree == 2)
-      do_cell_operation<2>(cell, src, dst_indices, dst);
+      do_cell_operation<2>(cell, src, dst_indices, dst, overwrite_groups);
     else if(degree == 3)
-      do_cell_operation<3>(cell, src, dst_indices, dst);
+      do_cell_operation<3>(cell, src, dst_indices, dst, overwrite_groups);
     else if(degree == 4)
-      do_cell_operation<4>(cell, src, dst_indices, dst);
+      do_cell_operation<4>(cell, src, dst_indices, dst, overwrite_groups);
 #ifndef DEBUG
     else if(degree == 5)
-      do_cell_operation<5>(cell, src, dst_indices, dst);
+      do_cell_operation<5>(cell, src, dst_indices, dst, overwrite_groups);
     else if(degree == 6)
-      do_cell_operation<6>(cell, src, dst_indices, dst);
+      do_cell_operation<6>(cell, src, dst_indices, dst, overwrite_groups);
     else if(degree == 7)
-      do_cell_operation<7>(cell, src, dst_indices, dst);
+      do_cell_operation<7>(cell, src, dst_indices, dst, overwrite_groups);
     else if(degree == 8)
-      do_cell_operation<8>(cell, src, dst_indices, dst);
+      do_cell_operation<8>(cell, src, dst_indices, dst, overwrite_groups);
     else if(degree == 9)
-      do_cell_operation<9>(cell, src, dst_indices, dst);
+      do_cell_operation<9>(cell, src, dst_indices, dst, overwrite_groups);
 #endif
     else
       AssertThrow(false, ExcMessage("Degree " + std::to_string(degree) + " not instantiated"));
@@ -2844,7 +2846,9 @@ private:
       [&](const unsigned int cell, const auto & add) {
         for(unsigned int entity = 0; entity < 2 * dim + 1; ++entity)
           for(unsigned int v = 0; v < n_active_entries_per_cell_batch(cell); ++v)
-            add(dof_indices[cell][entity][v], entity < 2 * dim ? dofs_on_quad : dofs_on_hex);
+            add(dof_indices[cell][entity][v],
+                entity < 2 * dim ? dofs_on_quad : dofs_on_hex,
+                scatter_group(entity));
       },
       true);
 
@@ -3329,35 +3333,43 @@ private:
   }
 
   // Add 'n_entries' entries of 'in' to 'dst_vector' at the cell dofs of the
-  // filled lanes, starting at 'offset' relative to the index of the lane
+  // filled lanes, starting at 'offset' relative to the index of the lane,
+  // or store them if 'add' is false
   static DEAL_II_ALWAYS_INLINE void
   add_cell_dofs(const VectorizedArray<Number> *           in,
                 const unsigned int                        n_entries,
                 const unsigned int                        offset,
                 const std::array<unsigned int, n_lanes> & indices,
                 const unsigned int                        n_filled_lanes,
-                Number *                                  dst_vector)
+                Number *                                  dst_vector,
+                const bool                                add = true)
   {
     if(n_filled_lanes == n_lanes)
-      vectorized_transpose_and_store(true, n_entries, in, indices.data(), dst_vector + offset);
+      vectorized_transpose_and_store(add, n_entries, in, indices.data(), dst_vector + offset);
     else
       for(unsigned int v = 0; v < n_filled_lanes; ++v)
       {
         Number * dst_ptr = dst_vector + indices[v] + offset;
-        for(unsigned int i = 0; i < n_entries; ++i)
-          dst_ptr[i] += in[i][v];
+        if(add)
+          for(unsigned int i = 0; i < n_entries; ++i)
+            dst_ptr[i] += in[i][v];
+        else
+          for(unsigned int i = 0; i < n_entries; ++i)
+            dst_ptr[i] = in[i][v];
       }
   }
 
   // Add the face dofs in 'in' of face 'face' to 'dst_vector', skipping
-  // constrained lanes (invalid index); transpose of load_face_dofs()
+  // constrained lanes (invalid index), or store them if 'add' is false;
+  // transpose of load_face_dofs()
   static DEAL_II_ALWAYS_INLINE void
   add_face_dofs(const VectorizedArray<Number> *                             in,
                 const dealii::ndarray<unsigned int, 2 * dim + 1, n_lanes> & dof_indices,
                 const unsigned int                                          face,
                 const unsigned int                                          dofs_per_face,
                 const unsigned int                                          n_filled_lanes,
-                Number *                                                    dst_vector)
+                Number *                                                    dst_vector,
+                const bool                                                  add = true)
   {
     bool all_indices_unconstrained = n_filled_lanes == n_lanes;
     for(const unsigned int i : dof_indices[face])
@@ -3367,15 +3379,31 @@ private:
         break;
       }
     if(all_indices_unconstrained)
-      vectorized_transpose_and_store(true, dofs_per_face, in, dof_indices[face].data(), dst_vector);
+      vectorized_transpose_and_store(add, dofs_per_face, in, dof_indices[face].data(), dst_vector);
     else
       for(unsigned int v = 0; v < n_filled_lanes; ++v)
         if(dof_indices[face][v] != numbers::invalid_unsigned_int)
         {
           Number * dst_ptr = dst_vector + dof_indices[face][v];
-          for(unsigned int i = 0; i < dofs_per_face; ++i)
-            dst_ptr[i] += in[i][v];
+          if(add)
+            for(unsigned int i = 0; i < dofs_per_face; ++i)
+              dst_ptr[i] += in[i][v];
+          else
+            for(unsigned int i = 0; i < dofs_per_face; ++i)
+              dst_ptr[i] = in[i][v];
         }
+  }
+
+  // Group of the writes of 'entity' (a face or, for 2*dim, the cell
+  // interior) in integrate_cell_scatter(), see
+  // ScratchMatrixVectorProduct::EntityFunction: the face in upper direction
+  // of each coordinate direction is written before the one in lower
+  // direction, as the cell order of the loop tends to visit a face first as
+  // the upper face of a cell and then as the lower face of the neighbor
+  static constexpr unsigned int
+  scatter_group(const unsigned int entity)
+  {
+    return entity < 2 * dim ? (entity ^ 1) : 2 * dim;
   }
 
   // Last step of the integration of the convective term in the layered
@@ -3561,8 +3589,14 @@ private:
   integrate_cell_scatter(const dealii::ndarray<unsigned int, 2 * dim + 1, n_lanes> & dof_indices,
                          const unsigned int                                          n_filled_lanes,
                          VectorizedArray<Number> *                                   quad_values,
-                         Number * dst_vector) const
+                         Number *                                                    dst_vector,
+                         const std::uint32_t overwrite_groups = 0) const
   {
+    // Add into dst_vector, apart from the groups of overwrite_groups (see
+    // scatter_group()), whose values are stored
+    const auto add = [overwrite_groups](const unsigned int entity) {
+      return ((overwrite_groups >> scatter_group(entity)) & 1) == 0;
+    };
     static_assert(n_t > 1, "Degree 0 not supported");
     constexpr unsigned int n_n                = n_t + 1;
     constexpr unsigned int dofs_per_face      = dealii::Utilities::pow(n_t, dim - 1);
@@ -3646,44 +3680,16 @@ private:
           data_cell[i_y * (n_t - 1) + i] = data_interpolate[1 + i];
       }
 
-      if(n_filled_lanes == n_lanes)
-        vectorized_transpose_and_store(true,
-                                       dofs_per_plane,
-                                       data_cell,
-                                       dof_indices[2 * dim].data(),
-                                       dst_vector + i_z * dofs_per_plane);
-      else
-        for(unsigned int v = 0; v < n_filled_lanes; ++v)
-        {
-          Number * dst_ptr = dst_vector + dof_indices[2 * dim][v] + i_z * dofs_per_plane;
-          for(unsigned int i = 0; i < dofs_per_plane; ++i)
-            dst_ptr[i] += data_cell[i][v];
-        }
+      add_cell_dofs(data_cell,
+                    dofs_per_plane,
+                    i_z * dofs_per_plane,
+                    dof_indices[2 * dim],
+                    n_filled_lanes,
+                    dst_vector,
+                    add(2 * dim));
     }
-    for(unsigned int f = 0; f < 2; ++f)
-    {
-      // check if indices unconstrained
-      bool all_indices_unconstrained = n_filled_lanes == n_lanes;
-      for(const unsigned int i : dof_indices[f])
-        if(i == numbers::invalid_unsigned_int)
-        {
-          all_indices_unconstrained = false;
-          break;
-        }
-      if(all_indices_unconstrained)
-        vectorized_transpose_and_store(
-          true, dofs_per_face, data_f[f], dof_indices[f].data(), dst_vector);
-      else
-      {
-        for(unsigned int v = 0; v < n_filled_lanes; ++v)
-          if(dof_indices[f][v] != numbers::invalid_unsigned_int)
-          {
-            Number * dst_ptr = dst_vector + dof_indices[f][v];
-            for(unsigned int i = 0; i < dofs_per_face; ++i)
-              dst_ptr[i] += data_f[f][i][v];
-          }
-      }
-    }
+    for(const unsigned int f : {1, 0})
+      add_face_dofs(data_f[f], dof_indices, f, dofs_per_face, n_filled_lanes, dst_vector, add(f));
 
     // y component
     for(unsigned int i_z = 0; i_z < (dim > 2 ? n_t : 1); ++i_z)
@@ -3721,48 +3727,22 @@ private:
           data_cell[i * n_t + i_x] = data_interpolate[1 + i];
       }
 
-      if(n_filled_lanes == n_lanes)
-        vectorized_transpose_and_store(true,
-                                       dofs_per_plane,
-                                       data_cell,
-                                       dof_indices[2 * dim].data(),
-                                       dst_vector + cell_dofs_per_comp + i_z * dofs_per_plane);
-      else
-        for(unsigned int v = 0; v < n_filled_lanes; ++v)
-        {
-          Number * dst_ptr =
-            dst_vector + dof_indices[2 * dim][v] + i_z * dofs_per_plane + cell_dofs_per_comp;
-          for(unsigned int i = 0; i < dofs_per_plane; ++i)
-            dst_ptr[i] += data_cell[i][v];
-        }
+      add_cell_dofs(data_cell,
+                    dofs_per_plane,
+                    cell_dofs_per_comp + i_z * dofs_per_plane,
+                    dof_indices[2 * dim],
+                    n_filled_lanes,
+                    dst_vector,
+                    add(2 * dim));
     }
-    for(unsigned int f = 0; f < 2; ++f)
-    {
-      // check if indices unconstrained
-      bool all_indices_unconstrained = n_filled_lanes == n_lanes;
-      for(const unsigned int i : dof_indices[2 + f])
-        if(i == numbers::invalid_unsigned_int)
-        {
-          all_indices_unconstrained = false;
-          break;
-        }
-      if(all_indices_unconstrained)
-        vectorized_transpose_and_store(
-          true, dofs_per_face, data_f[f], dof_indices[2 + f].data(), dst_vector);
-      else
-      {
-        for(unsigned int v = 0; v < n_filled_lanes; ++v)
-          if(dof_indices[2 + f][v] != numbers::invalid_unsigned_int)
-          {
-            Number * dst_ptr = dst_vector + dof_indices[2 + f][v];
-            for(unsigned int i = 0; i < dofs_per_face; ++i)
-              dst_ptr[i] += data_f[f][i][v];
-          }
-      }
-    }
+    for(const unsigned int f : {1, 0})
+      add_face_dofs(
+        data_f[f], dof_indices, 2 + f, dofs_per_face, n_filled_lanes, dst_vector, add(2 + f));
 
+    // in z direction from the top, so that the upper face is written before
+    // the lower one, see scatter_group()
     if constexpr(dim == 3)
-      for(unsigned int i2 = 0; i2 < n_n; ++i2)
+      for(unsigned int i2 = n_n; i2-- > 0;)
       {
         VectorizedArray<Number> * in_i2 = quad_values + i2 * n_points_1d * n_points_1d * dim + 2;
         for(unsigned int i1 = 0; i1 < n_points_1d; ++i1)
@@ -3790,48 +3770,18 @@ private:
 
         if(i2 == 0 || i2 == n_t)
         {
-          const unsigned int f = i2 == 0 ? 0 : 1;
-
-          // check if indices unconstrained
-          bool all_indices_unconstrained = n_filled_lanes == n_lanes;
-          for(const unsigned int i : dof_indices[4 + f])
-            if(i == numbers::invalid_unsigned_int)
-            {
-              all_indices_unconstrained = false;
-              break;
-            }
-          if(all_indices_unconstrained)
-            vectorized_transpose_and_store(
-              true, dofs_per_face, data_points, dof_indices[4 + f].data(), dst_vector);
-          else
-          {
-            for(unsigned int v = 0; v < n_filled_lanes; ++v)
-              if(dof_indices[4 + f][v] != numbers::invalid_unsigned_int)
-              {
-                Number * dst_ptr = dst_vector + dof_indices[4 + f][v];
-                for(unsigned int i = 0; i < dofs_per_face; ++i)
-                  dst_ptr[i] += data_points[i][v];
-              }
-          }
+          const unsigned int face = i2 == 0 ? 4 : 5;
+          add_face_dofs(
+            data_points, dof_indices, face, dofs_per_face, n_filled_lanes, dst_vector, add(face));
         }
         else
-        {
-          if(n_filled_lanes == n_lanes)
-            vectorized_transpose_and_store(true,
-                                           dofs_per_face,
-                                           data_points,
-                                           dof_indices[2 * dim].data(),
-                                           dst_vector + 2 * cell_dofs_per_comp +
-                                             (i2 - 1) * dofs_per_face);
-          else
-            for(unsigned int v = 0; v < n_filled_lanes; ++v)
-            {
-              Number * dst_ptr = dst_vector + dof_indices[2 * dim][v] + (i2 - 1) * dofs_per_face +
-                                 2 * cell_dofs_per_comp;
-              for(unsigned int i = 0; i < dofs_per_face; ++i)
-                dst_ptr[i] += data_points[i][v];
-            }
-        }
+          add_cell_dofs(data_points,
+                        dofs_per_face,
+                        2 * cell_dofs_per_comp + (i2 - 1) * dofs_per_face,
+                        dof_indices[2 * dim],
+                        n_filled_lanes,
+                        dst_vector,
+                        add(2 * dim));
       }
   }
 
@@ -4746,13 +4696,16 @@ private:
 
   // Variant of the cell operation that writes the result into the array
   // 'dst' at the positions given by 'dst_indices' (in the same format as
-  // dof_indices), whereas src is read with the regular dof_indices.
+  // dof_indices), whereas src is read with the regular dof_indices. The
+  // groups in 'overwrite_groups' store their values instead of adding them,
+  // see integrate_cell_scatter().
   template<int degree>
   void
   do_cell_operation(const unsigned int                                          cell,
                     const VectorType &                                          src,
                     const dealii::ndarray<unsigned int, 2 * dim + 1, n_lanes> & dst_indices,
-                    Number *                                                    dst) const
+                    Number *                                                    dst,
+                    const std::uint32_t overwrite_groups = 0) const
   {
     constexpr unsigned int n_q_points_1d = degree + 1;
     constexpr unsigned int n_points      = Utilities::pow(n_q_points_1d, dim);
@@ -4775,10 +4728,8 @@ private:
     else
       compute_cell_mass<n_q_points_1d>(cell, this->factor_mass, quad_values, out_values);
 
-    integrate_cell_scatter<degree, n_q_points_1d>(dst_indices,
-                                                  n_active_entries_per_cell_batch(cell),
-                                                  out_values,
-                                                  dst);
+    integrate_cell_scatter<degree, n_q_points_1d>(
+      dst_indices, n_active_entries_per_cell_batch(cell), out_values, dst, overwrite_groups);
   }
 
   // Compute the diagonal of the operator on a cell batch and add it into

@@ -2339,15 +2339,14 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
       }
 
       // ... initialize smoother
+      // point Jacobi, for float with the diagonal in BF16 format to reduce
+      // the memory transfer in the smoother
       typename SmootherType::AdditionalData smoother_data;
-      smoother_data.preconditioner = std::make_shared<SmootherPreconditionerType>();
-      mg_matrices[level].compute_inverse_diagonal(smoother_data.preconditioner->get_vector());
-
-      // For 'float' numbers, round the diagonal to BF16 format to reduce
-      // memory transfer in the smoother
-      if constexpr(std::is_same_v<Number, float>)
-        ExaDG::round_to_bf16(smoother_data.preconditioner->get_vector(),
-                             smoother_data.preconditioner_bf16);
+      {
+        const auto inverse_diagonal = std::make_shared<SmootherPreconditionerType>();
+        mg_matrices[level].compute_inverse_diagonal(inverse_diagonal->get_vector());
+        smoother_data.set_inverse_diagonal(inverse_diagonal);
+      }
 
       smoother_data.smoothing_range = range_fe;
       smoother_data.polynomial_type = kind_fe;
@@ -2367,13 +2366,17 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
       const bool level_block_jacobi =
         level_embedded_jacobi || level_patch_jacobi ||
         (try_block_jacobi && mg_matrices[level].setup_block_inverse(level_constraints[level]));
-      const auto apply_block = [&matrix = mg_matrices[level],
-                                level_embedded_jacobi](VectorType & dst, const VectorType & src) {
-        if(level_embedded_jacobi)
-          matrix.apply_block_inverse_vectorized(dst, src);
-        else
-          matrix.apply_block_inverse(dst, src);
-      };
+      using PreconditionerType = typename SmootherType::PreconditionerType;
+      if(level_embedded_jacobi)
+        smoother_data.preconditioner_type = PreconditionerType::block_embedded;
+      else if(level_block_jacobi)
+      {
+        smoother_data.preconditioner_type = PreconditionerType::global;
+        smoother_data.global_preconditioner =
+          [&matrix = mg_matrices[level]](VectorType & dst, const VectorType & src) {
+            matrix.apply_block_inverse_basic(dst, src);
+          };
+      }
       // Chebyshev degree: on block-Jacobi levels from
       // SolverSettingsExtruded::chebyshev_degree_fe_block, otherwise
       // degree_fe or degree_linear
@@ -2401,24 +2404,10 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
 
       dealii::internal::set_initial_guess(rhs[level]);
       make_zero_mean(mg_matrices[level].get_constrained_dofs(), rhs[level]);
-      if(level_block_jacobi)
-      {
-        struct BlockInverse
-        {
-          void
-          vmult(VectorType & dst, const VectorType & src) const
-          {
-            function(dst, src);
-          }
-          std::function<void(VectorType &, const VectorType &)> function;
-        };
-        solver.solve(mg_matrices[level], temp_vector[level], rhs[level], BlockInverse{apply_block});
-      }
-      else
-        solver.solve(mg_matrices[level],
-                     temp_vector[level],
-                     rhs[level],
-                     *smoother_data.preconditioner);
+      solver.solve(mg_matrices[level],
+                   temp_vector[level],
+                   rhs[level],
+                   typename SmootherType::Preconditioner{mg_matrices[level], smoother_data});
 
       if(eigenvalue_tracker.values.empty())
         smoother_data.max_eigenvalue = 1.0;
@@ -2448,22 +2437,6 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
          mg_matrices[level].get_matrix_free().get_dof_handler().get_fe().degree > 1 &&
          Utilities::MPI::max(mg_matrices[level].has_hanging_nodes() ? 1 : 0, MPI_COMM_WORLD) == 1)
         mg_matrices[level].print_block_box_statistics("on level " + std::to_string(level));
-
-      // For float, we use the bf16 representation
-      if constexpr(std::is_same_v<Number, float>)
-        smoother_data.preconditioner.reset();
-      if(level_embedded_jacobi)
-      {
-        smoother_data.use_embedded_block_inverse = true;
-        smoother_data.preconditioner.reset();
-        smoother_data.preconditioner_bf16.clear();
-      }
-      else if(level_block_jacobi)
-      {
-        smoother_data.global_preconditioner = apply_block;
-        smoother_data.preconditioner.reset();
-        smoother_data.preconditioner_bf16.clear();
-      }
 
       mg_smoother[level].initialize(mg_matrices[level], smoother_data);
 
@@ -2511,15 +2484,14 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
       dg_matrix_fe_order.set_penalty_parameters(ip_factor);
     }
     {
+      // point Jacobi, for float with the diagonal in BF16 format to reduce
+      // the memory transfer in the smoother
       typename SmootherTypeDG::AdditionalData smoother_data_dg;
-      smoother_data_dg.preconditioner = std::make_shared<SmootherPreconditionerType>();
-      dg_matrix.compute_inverse_diagonal(smoother_data_dg.preconditioner->get_vector());
-
-      // For 'float' numbers, round the diagonal to BF16 format to reduce
-      // memory transfer in the smoother
-      if constexpr(std::is_same_v<Number, float>)
-        ExaDG::round_to_bf16(smoother_data_dg.preconditioner->get_vector(),
-                             smoother_data_dg.preconditioner_bf16);
+      {
+        const auto inverse_diagonal = std::make_shared<SmootherPreconditionerType>();
+        dg_matrix.compute_inverse_diagonal(inverse_diagonal->get_vector());
+        smoother_data_dg.set_inverse_diagonal(inverse_diagonal);
+      }
       smoother_data_dg.smoothing_range = range_dg;
       smoother_data_dg.degree          = degree_dg;
       smoother_data_dg.polynomial_type = kind_dg;
@@ -2558,19 +2530,12 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
                       << defects[0] << " / " << defects[1] << " / " << defects[2] << ", using "
                       << settings.dg_block_iterations << std::endl;
         }
-        struct BlockInverse
-        {
-          void
-          vmult(VectorType & dst, const VectorType & src) const
-          {
-            matrix.apply_block_inverse(dst, src);
-          }
-          const MatrixTypeDG & matrix;
-        };
-        solver.solve(dg_matrix, solution_update_dg, rhs_dg, BlockInverse{dg_matrix});
+        smoother_data_dg.preconditioner_type = SmootherTypeDG::PreconditionerType::block_embedded;
       }
-      else
-        solver.solve(dg_matrix, solution_update_dg, rhs_dg, *smoother_data_dg.preconditioner);
+      solver.solve(dg_matrix,
+                   solution_update_dg,
+                   rhs_dg,
+                   typename SmootherTypeDG::Preconditioner{dg_matrix, smoother_data_dg});
 
       if(eigenvalue_tracker.values.empty())
         smoother_data_dg.max_eigenvalue = 1.0;
@@ -2583,16 +2548,6 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
                   << ", max eigenvalue estimate "
                   << (eigenvalue_tracker.values.empty() ? 0. : eigenvalue_tracker.values.back())
                   << std::endl;
-
-      // For float, we use the bf16 representation
-      if constexpr(std::is_same_v<Number, float>)
-        smoother_data_dg.preconditioner.reset();
-      if(dg_block_jacobi)
-      {
-        smoother_data_dg.use_embedded_block_inverse = true;
-        smoother_data_dg.preconditioner.reset();
-        smoother_data_dg.preconditioner_bf16.clear();
-      }
 
       mg_smoother_dg.initialize(dg_matrix, smoother_data_dg);
     }
