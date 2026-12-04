@@ -1499,8 +1499,9 @@ PatchLayoutFE<dim, Number>::do_setup(const MatrixFree<dim, Number> &            
     typename Triangulation<dim>::cell_iterator coarse = cell;
     while(coarse->level() > 0)
       coarse = coarse->parent();
-    std::array<int, 3> c = coarse_index[coarse->index()];
-    for(const auto child : cell->id().get_child_indices())
+    std::array<int, 3> c        = coarse_index[coarse->index()];
+    const auto         children = cell->id().get_child_indices();
+    for(const auto child : children)
       for(unsigned int d = 0; d < 3; ++d)
         c[d] = 2 * c[d] + ((child >> d) & 1);
     return c;

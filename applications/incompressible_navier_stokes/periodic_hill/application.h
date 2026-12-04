@@ -457,6 +457,16 @@ public:
       prm.add_parameter("MomentumLinearSolver",
                         momentum_solver_type,
                         "Iterative solver chosen for the momentum (viscous) solver");
+      prm.add_parameter("PressurePoissonRelTol",
+                        rel_tol_pressure_poisson,
+                        "Relative tolerance of the pressure Poisson solver. A value of 0 "
+                        "selects the default (5e-6, or 1e-9 for convergence studies).",
+                        dealii::Patterns::Double(0.0, 1.0));
+      prm.add_parameter("MomentumRelTol",
+                        rel_tol_momentum,
+                        "Relative tolerance of the momentum (viscous) solver. A value of 0 "
+                        "selects the default (5e-10, or 1e-9 for convergence studies).",
+                        dealii::Patterns::Double(0.0, 1.0));
       prm.add_parameter("PressureSmootherPreconditioner",
                         pressure_smoother_preconditioner,
                         "Preconditioner within the Chebyshev smoother on the DG level of the "
@@ -699,7 +709,11 @@ private:
 
     // pressure Poisson equation
     this->param.solver_data_pressure_poisson =
-      SolverData(1000, abs_tol_lin, rel_tol_lin_ppe, LinearSolver::CG, 100);
+      SolverData(1000,
+                 abs_tol_lin,
+                 rel_tol_pressure_poisson > 0.0 ? rel_tol_pressure_poisson : rel_tol_lin_ppe,
+                 LinearSolver::CG,
+                 100);
     this->param.preconditioner_pressure_poisson      = PreconditionerPressurePoisson::Multigrid;
     this->param.multigrid_data_pressure_poisson.type = MultigridType::cphMG;
     this->param.multigrid_data_pressure_poisson.smoother_data.preconditioner =
@@ -723,7 +737,10 @@ private:
       this->param.order_time_integrator <= 2 ? this->param.order_time_integrator : 2;
 
     this->param.solver_data_momentum =
-      SolverData(1000, abs_tol_lin, rel_tol_lin_momentum, momentum_solver_type);
+      SolverData(1000,
+                 abs_tol_lin,
+                 rel_tol_momentum > 0.0 ? rel_tol_momentum : rel_tol_lin_momentum,
+                 momentum_solver_type);
     this->param.preconditioner_momentum = spatial_discretization == SpatialDiscretization::L2 ?
                                             MomentumPreconditioner::InverseMassMatrix :
                                             MomentumPreconditioner::PointJacobi;
@@ -1626,6 +1643,10 @@ private:
   LinearSolver           momentum_solver_type    = LinearSolver::CG;
 
   PreconditionerSmoother pressure_smoother_preconditioner = PreconditionerSmoother::BlockJacobi;
+
+  // relative solver tolerances, 0 selects the default
+  double rel_tol_pressure_poisson = 0.0;
+  double rel_tol_momentum         = 0.0;
 
   // postprocessing
 
