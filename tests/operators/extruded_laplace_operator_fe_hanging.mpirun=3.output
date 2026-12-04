@@ -1,0 +1,466 @@
+FE degree 1, double, 264 cells, 456 DoFs
+  has hanging nodes                             : 1
+  cells with hanging nodes                      : 96
+  read with hanging nodes vs. FEEvaluation      : OK
+  own indices: wrongly visited/missed DoFs      : 0
+  vmult vs. Poisson::LaplaceOperator            : OK
+  inverse diagonal vs. Poisson::LaplaceOperator : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  Chebyshev degree 1 vmult                      : OK
+  Chebyshev degree 1 step                       : OK
+  Chebyshev degree 1 vmult_with_residual        : OK
+  Chebyshev degree 1 last residual norm         : OK
+  Chebyshev degree 2 vmult                      : OK
+  Chebyshev degree 2 step                       : OK
+  Chebyshev degree 2 vmult_with_residual        : OK
+  Chebyshev degree 2 last residual norm         : OK
+  Chebyshev degree 4 vmult                      : OK
+  Chebyshev degree 4 step                       : OK
+  Chebyshev degree 4 vmult_with_residual        : OK
+  Chebyshev degree 4 last residual norm         : OK
+  eliminated constraints: 168 constrained DoFs, vector size 288 vs. 456
+  eliminated constraints: vmult                 : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  eliminated constraints: inverse diagonal      : OK
+
+FE degree 1, float, 264 cells, 456 DoFs
+  has hanging nodes                             : 1
+  cells with hanging nodes                      : 96
+  read with hanging nodes vs. FEEvaluation      : OK
+  own indices: wrongly visited/missed DoFs      : 0
+  vmult vs. Poisson::LaplaceOperator            : OK
+  inverse diagonal vs. Poisson::LaplaceOperator : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  Chebyshev degree 1 vmult                      : OK
+  Chebyshev degree 1 step                       : OK
+  Chebyshev degree 1 vmult_with_residual        : OK
+  Chebyshev degree 1 last residual norm         : OK
+  Chebyshev degree 2 vmult                      : OK
+  Chebyshev degree 2 step                       : OK
+  Chebyshev degree 2 vmult_with_residual        : OK
+  Chebyshev degree 2 last residual norm         : OK
+  Chebyshev degree 4 vmult                      : OK
+  Chebyshev degree 4 step                       : OK
+  Chebyshev degree 4 vmult_with_residual        : OK
+  Chebyshev degree 4 last residual norm         : OK
+  eliminated constraints: 168 constrained DoFs, vector size 288 vs. 456
+  eliminated constraints: vmult                 : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  eliminated constraints: inverse diagonal      : OK
+
+FE degree 2, double, 264 cells, 2909 DoFs
+  has hanging nodes                             : 1
+  cells with hanging nodes                      : 96
+  read with hanging nodes vs. FEEvaluation      : OK
+  own indices: wrongly visited/missed DoFs      : 0
+  vmult vs. Poisson::LaplaceOperator            : OK
+  inverse diagonal vs. Poisson::LaplaceOperator : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  Chebyshev degree 1 vmult                      : OK
+  Chebyshev degree 1 step                       : OK
+  Chebyshev degree 1 vmult_with_residual        : OK
+  Chebyshev degree 1 last residual norm         : OK
+  Chebyshev degree 2 vmult                      : OK
+  Chebyshev degree 2 step                       : OK
+  Chebyshev degree 2 vmult_with_residual        : OK
+  Chebyshev degree 2 last residual norm         : OK
+  Chebyshev degree 4 vmult                      : OK
+  Chebyshev degree 4 step                       : OK
+  Chebyshev degree 4 vmult_with_residual        : OK
+  Chebyshev degree 4 last residual norm         : OK
+  block inverse set up                          : OK
+  blocks: unknowns not in exactly one block     : 0
+  block inverse symmetric                       : OK
+  block inverse positive                        : OK
+  Chebyshev block 1st kind degree 1 vmult       : OK
+  Chebyshev block 1st kind degree 1 step        : OK
+  Chebyshev block 1st kind degree 2 vmult       : OK
+  Chebyshev block 1st kind degree 2 step        : OK
+  Chebyshev block 1st kind degree 4 vmult       : OK
+  Chebyshev block 1st kind degree 4 step        : OK
+  Chebyshev block 4th kind degree 1 vmult       : OK
+  Chebyshev block 4th kind degree 1 step        : OK
+  Chebyshev block 4th kind degree 2 vmult       : OK
+  Chebyshev block 4th kind degree 2 step        : OK
+  Chebyshev block 4th kind degree 4 vmult       : OK
+  Chebyshev block 4th kind degree 4 step        : OK
+  vectorized block inverse set up               : OK
+  vectorized block inverse symmetric            : OK
+  vectorized block inverse positive             : OK
+  Chebyshev embedded block 1st kind degree 1 vmult: OK
+  Chebyshev embedded block 1st kind degree 1 step: OK
+  Chebyshev embedded block 1st kind degree 1 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 2 vmult: OK
+  Chebyshev embedded block 1st kind degree 2 step: OK
+  Chebyshev embedded block 1st kind degree 2 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 4 vmult: OK
+  Chebyshev embedded block 1st kind degree 4 step: OK
+  Chebyshev embedded block 1st kind degree 4 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 1 vmult: OK
+  Chebyshev embedded block 4th kind degree 1 step: OK
+  Chebyshev embedded block 4th kind degree 1 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 2 vmult: OK
+  Chebyshev embedded block 4th kind degree 2 step: OK
+  Chebyshev embedded block 4th kind degree 2 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 4 vmult: OK
+  Chebyshev embedded block 4th kind degree 4 step: OK
+  Chebyshev embedded block 4th kind degree 4 last residual norm: OK
+  eliminated constraints: 701 constrained DoFs, vector size 2208 vs. 2909
+  eliminated constraints: vmult                 : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  eliminated constraints: inverse diagonal      : OK
+  eliminated constraints: block batches         : OK
+  eliminated constraints: vectorized block inverse: OK
+
+FE degree 2, float, 264 cells, 2909 DoFs
+  has hanging nodes                             : 1
+  cells with hanging nodes                      : 96
+  read with hanging nodes vs. FEEvaluation      : OK
+  own indices: wrongly visited/missed DoFs      : 0
+  vmult vs. Poisson::LaplaceOperator            : OK
+  inverse diagonal vs. Poisson::LaplaceOperator : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  Chebyshev degree 1 vmult                      : OK
+  Chebyshev degree 1 step                       : OK
+  Chebyshev degree 1 vmult_with_residual        : OK
+  Chebyshev degree 1 last residual norm         : OK
+  Chebyshev degree 2 vmult                      : OK
+  Chebyshev degree 2 step                       : OK
+  Chebyshev degree 2 vmult_with_residual        : OK
+  Chebyshev degree 2 last residual norm         : OK
+  Chebyshev degree 4 vmult                      : OK
+  Chebyshev degree 4 step                       : OK
+  Chebyshev degree 4 vmult_with_residual        : OK
+  Chebyshev degree 4 last residual norm         : OK
+  block inverse set up                          : OK
+  blocks: unknowns not in exactly one block     : 0
+  block inverse symmetric                       : OK
+  block inverse positive                        : OK
+  Chebyshev block 1st kind degree 1 vmult       : OK
+  Chebyshev block 1st kind degree 1 step        : OK
+  Chebyshev block 1st kind degree 2 vmult       : OK
+  Chebyshev block 1st kind degree 2 step        : OK
+  Chebyshev block 1st kind degree 4 vmult       : OK
+  Chebyshev block 1st kind degree 4 step        : OK
+  Chebyshev block 4th kind degree 1 vmult       : OK
+  Chebyshev block 4th kind degree 1 step        : OK
+  Chebyshev block 4th kind degree 2 vmult       : OK
+  Chebyshev block 4th kind degree 2 step        : OK
+  Chebyshev block 4th kind degree 4 vmult       : OK
+  Chebyshev block 4th kind degree 4 step        : OK
+  vectorized block inverse set up               : OK
+  vectorized block inverse symmetric            : OK
+  vectorized block inverse positive             : OK
+  Chebyshev embedded block 1st kind degree 1 vmult: OK
+  Chebyshev embedded block 1st kind degree 1 step: OK
+  Chebyshev embedded block 1st kind degree 1 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 2 vmult: OK
+  Chebyshev embedded block 1st kind degree 2 step: OK
+  Chebyshev embedded block 1st kind degree 2 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 4 vmult: OK
+  Chebyshev embedded block 1st kind degree 4 step: OK
+  Chebyshev embedded block 1st kind degree 4 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 1 vmult: OK
+  Chebyshev embedded block 4th kind degree 1 step: OK
+  Chebyshev embedded block 4th kind degree 1 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 2 vmult: OK
+  Chebyshev embedded block 4th kind degree 2 step: OK
+  Chebyshev embedded block 4th kind degree 2 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 4 vmult: OK
+  Chebyshev embedded block 4th kind degree 4 step: OK
+  Chebyshev embedded block 4th kind degree 4 last residual norm: OK
+  eliminated constraints: 701 constrained DoFs, vector size 2208 vs. 2909
+  eliminated constraints: vmult                 : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  eliminated constraints: inverse diagonal      : OK
+  eliminated constraints: block batches         : OK
+  eliminated constraints: vectorized block inverse: OK
+
+FE degree 3, double, 264 cells, 8910 DoFs
+  has hanging nodes                             : 1
+  cells with hanging nodes                      : 96
+  read with hanging nodes vs. FEEvaluation      : OK
+  own indices: wrongly visited/missed DoFs      : 0
+  vmult vs. Poisson::LaplaceOperator            : OK
+  inverse diagonal vs. Poisson::LaplaceOperator : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  Chebyshev degree 1 vmult                      : OK
+  Chebyshev degree 1 step                       : OK
+  Chebyshev degree 1 vmult_with_residual        : OK
+  Chebyshev degree 1 last residual norm         : OK
+  Chebyshev degree 2 vmult                      : OK
+  Chebyshev degree 2 step                       : OK
+  Chebyshev degree 2 vmult_with_residual        : OK
+  Chebyshev degree 2 last residual norm         : OK
+  Chebyshev degree 4 vmult                      : OK
+  Chebyshev degree 4 step                       : OK
+  Chebyshev degree 4 vmult_with_residual        : OK
+  Chebyshev degree 4 last residual norm         : OK
+  block inverse set up                          : OK
+  blocks: unknowns not in exactly one block     : 0
+  block inverse symmetric                       : OK
+  block inverse positive                        : OK
+  Chebyshev block 1st kind degree 1 vmult       : OK
+  Chebyshev block 1st kind degree 1 step        : OK
+  Chebyshev block 1st kind degree 2 vmult       : OK
+  Chebyshev block 1st kind degree 2 step        : OK
+  Chebyshev block 1st kind degree 4 vmult       : OK
+  Chebyshev block 1st kind degree 4 step        : OK
+  Chebyshev block 4th kind degree 1 vmult       : OK
+  Chebyshev block 4th kind degree 1 step        : OK
+  Chebyshev block 4th kind degree 2 vmult       : OK
+  Chebyshev block 4th kind degree 2 step        : OK
+  Chebyshev block 4th kind degree 4 vmult       : OK
+  Chebyshev block 4th kind degree 4 step        : OK
+  vectorized block inverse set up               : OK
+  vectorized block inverse symmetric            : OK
+  vectorized block inverse positive             : OK
+  Chebyshev embedded block 1st kind degree 1 vmult: OK
+  Chebyshev embedded block 1st kind degree 1 step: OK
+  Chebyshev embedded block 1st kind degree 1 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 2 vmult: OK
+  Chebyshev embedded block 1st kind degree 2 step: OK
+  Chebyshev embedded block 1st kind degree 2 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 4 vmult: OK
+  Chebyshev embedded block 1st kind degree 4 step: OK
+  Chebyshev embedded block 1st kind degree 4 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 1 vmult: OK
+  Chebyshev embedded block 4th kind degree 1 step: OK
+  Chebyshev embedded block 4th kind degree 1 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 2 vmult: OK
+  Chebyshev embedded block 4th kind degree 2 step: OK
+  Chebyshev embedded block 4th kind degree 2 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 4 vmult: OK
+  Chebyshev embedded block 4th kind degree 4 step: OK
+  Chebyshev embedded block 4th kind degree 4 last residual norm: OK
+  eliminated constraints: 1566 constrained DoFs, vector size 7344 vs. 8910
+  eliminated constraints: vmult                 : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  eliminated constraints: inverse diagonal      : OK
+  eliminated constraints: block batches         : OK
+  eliminated constraints: vectorized block inverse: OK
+
+FE degree 3, float, 264 cells, 8910 DoFs
+  has hanging nodes                             : 1
+  cells with hanging nodes                      : 96
+  read with hanging nodes vs. FEEvaluation      : OK
+  own indices: wrongly visited/missed DoFs      : 0
+  vmult vs. Poisson::LaplaceOperator            : OK
+  inverse diagonal vs. Poisson::LaplaceOperator : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  Chebyshev degree 1 vmult                      : OK
+  Chebyshev degree 1 step                       : OK
+  Chebyshev degree 1 vmult_with_residual        : OK
+  Chebyshev degree 1 last residual norm         : OK
+  Chebyshev degree 2 vmult                      : OK
+  Chebyshev degree 2 step                       : OK
+  Chebyshev degree 2 vmult_with_residual        : OK
+  Chebyshev degree 2 last residual norm         : OK
+  Chebyshev degree 4 vmult                      : OK
+  Chebyshev degree 4 step                       : OK
+  Chebyshev degree 4 vmult_with_residual        : OK
+  Chebyshev degree 4 last residual norm         : OK
+  block inverse set up                          : OK
+  blocks: unknowns not in exactly one block     : 0
+  block inverse symmetric                       : OK
+  block inverse positive                        : OK
+  Chebyshev block 1st kind degree 1 vmult       : OK
+  Chebyshev block 1st kind degree 1 step        : OK
+  Chebyshev block 1st kind degree 2 vmult       : OK
+  Chebyshev block 1st kind degree 2 step        : OK
+  Chebyshev block 1st kind degree 4 vmult       : OK
+  Chebyshev block 1st kind degree 4 step        : OK
+  Chebyshev block 4th kind degree 1 vmult       : OK
+  Chebyshev block 4th kind degree 1 step        : OK
+  Chebyshev block 4th kind degree 2 vmult       : OK
+  Chebyshev block 4th kind degree 2 step        : OK
+  Chebyshev block 4th kind degree 4 vmult       : OK
+  Chebyshev block 4th kind degree 4 step        : OK
+  vectorized block inverse set up               : OK
+  vectorized block inverse symmetric            : OK
+  vectorized block inverse positive             : OK
+  Chebyshev embedded block 1st kind degree 1 vmult: OK
+  Chebyshev embedded block 1st kind degree 1 step: OK
+  Chebyshev embedded block 1st kind degree 1 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 2 vmult: OK
+  Chebyshev embedded block 1st kind degree 2 step: OK
+  Chebyshev embedded block 1st kind degree 2 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 4 vmult: OK
+  Chebyshev embedded block 1st kind degree 4 step: OK
+  Chebyshev embedded block 1st kind degree 4 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 1 vmult: OK
+  Chebyshev embedded block 4th kind degree 1 step: OK
+  Chebyshev embedded block 4th kind degree 1 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 2 vmult: OK
+  Chebyshev embedded block 4th kind degree 2 step: OK
+  Chebyshev embedded block 4th kind degree 2 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 4 vmult: OK
+  Chebyshev embedded block 4th kind degree 4 step: OK
+  Chebyshev embedded block 4th kind degree 4 last residual norm: OK
+  eliminated constraints: 1566 constrained DoFs, vector size 7344 vs. 8910
+  eliminated constraints: vmult                 : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  eliminated constraints: inverse diagonal      : OK
+  eliminated constraints: block batches         : OK
+  eliminated constraints: vectorized block inverse: OK
+
+FE degree 4, double, 264 cells, 20043 DoFs
+  has hanging nodes                             : 1
+  cells with hanging nodes                      : 96
+  read with hanging nodes vs. FEEvaluation      : OK
+  own indices: wrongly visited/missed DoFs      : 0
+  vmult vs. Poisson::LaplaceOperator            : OK
+  inverse diagonal vs. Poisson::LaplaceOperator : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  Chebyshev degree 1 vmult                      : OK
+  Chebyshev degree 1 step                       : OK
+  Chebyshev degree 1 vmult_with_residual        : OK
+  Chebyshev degree 1 last residual norm         : OK
+  Chebyshev degree 2 vmult                      : OK
+  Chebyshev degree 2 step                       : OK
+  Chebyshev degree 2 vmult_with_residual        : OK
+  Chebyshev degree 2 last residual norm         : OK
+  Chebyshev degree 4 vmult                      : OK
+  Chebyshev degree 4 step                       : OK
+  Chebyshev degree 4 vmult_with_residual        : OK
+  Chebyshev degree 4 last residual norm         : OK
+  block inverse set up                          : OK
+  blocks: unknowns not in exactly one block     : 0
+  block inverse symmetric                       : OK
+  block inverse positive                        : OK
+  Chebyshev block 1st kind degree 1 vmult       : OK
+  Chebyshev block 1st kind degree 1 step        : OK
+  Chebyshev block 1st kind degree 2 vmult       : OK
+  Chebyshev block 1st kind degree 2 step        : OK
+  Chebyshev block 1st kind degree 4 vmult       : OK
+  Chebyshev block 1st kind degree 4 step        : OK
+  Chebyshev block 4th kind degree 1 vmult       : OK
+  Chebyshev block 4th kind degree 1 step        : OK
+  Chebyshev block 4th kind degree 2 vmult       : OK
+  Chebyshev block 4th kind degree 2 step        : OK
+  Chebyshev block 4th kind degree 4 vmult       : OK
+  Chebyshev block 4th kind degree 4 step        : OK
+  vectorized block inverse set up               : OK
+  vectorized block inverse symmetric            : OK
+  vectorized block inverse positive             : OK
+  Chebyshev embedded block 1st kind degree 1 vmult: OK
+  Chebyshev embedded block 1st kind degree 1 step: OK
+  Chebyshev embedded block 1st kind degree 1 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 2 vmult: OK
+  Chebyshev embedded block 1st kind degree 2 step: OK
+  Chebyshev embedded block 1st kind degree 2 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 4 vmult: OK
+  Chebyshev embedded block 1st kind degree 4 step: OK
+  Chebyshev embedded block 1st kind degree 4 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 1 vmult: OK
+  Chebyshev embedded block 4th kind degree 1 step: OK
+  Chebyshev embedded block 4th kind degree 1 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 2 vmult: OK
+  Chebyshev embedded block 4th kind degree 2 step: OK
+  Chebyshev embedded block 4th kind degree 2 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 4 vmult: OK
+  Chebyshev embedded block 4th kind degree 4 step: OK
+  Chebyshev embedded block 4th kind degree 4 last residual norm: OK
+  eliminated constraints: 2763 constrained DoFs, vector size 17280 vs. 20043
+  eliminated constraints: vmult                 : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  eliminated constraints: inverse diagonal      : OK
+  eliminated constraints: block batches         : OK
+  eliminated constraints: vectorized block inverse: OK
+
+FE degree 4, float, 264 cells, 20043 DoFs
+  has hanging nodes                             : 1
+  cells with hanging nodes                      : 96
+  read with hanging nodes vs. FEEvaluation      : OK
+  own indices: wrongly visited/missed DoFs      : 0
+  vmult vs. Poisson::LaplaceOperator            : OK
+  inverse diagonal vs. Poisson::LaplaceOperator : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  Chebyshev degree 1 vmult                      : OK
+  Chebyshev degree 1 step                       : OK
+  Chebyshev degree 1 vmult_with_residual        : OK
+  Chebyshev degree 1 last residual norm         : OK
+  Chebyshev degree 2 vmult                      : OK
+  Chebyshev degree 2 step                       : OK
+  Chebyshev degree 2 vmult_with_residual        : OK
+  Chebyshev degree 2 last residual norm         : OK
+  Chebyshev degree 4 vmult                      : OK
+  Chebyshev degree 4 step                       : OK
+  Chebyshev degree 4 vmult_with_residual        : OK
+  Chebyshev degree 4 last residual norm         : OK
+  block inverse set up                          : OK
+  blocks: unknowns not in exactly one block     : 0
+  block inverse symmetric                       : OK
+  block inverse positive                        : OK
+  Chebyshev block 1st kind degree 1 vmult       : OK
+  Chebyshev block 1st kind degree 1 step        : OK
+  Chebyshev block 1st kind degree 2 vmult       : OK
+  Chebyshev block 1st kind degree 2 step        : OK
+  Chebyshev block 1st kind degree 4 vmult       : OK
+  Chebyshev block 1st kind degree 4 step        : OK
+  Chebyshev block 4th kind degree 1 vmult       : OK
+  Chebyshev block 4th kind degree 1 step        : OK
+  Chebyshev block 4th kind degree 2 vmult       : OK
+  Chebyshev block 4th kind degree 2 step        : OK
+  Chebyshev block 4th kind degree 4 vmult       : OK
+  Chebyshev block 4th kind degree 4 step        : OK
+  vectorized block inverse set up               : OK
+  vectorized block inverse symmetric            : OK
+  vectorized block inverse positive             : OK
+  Chebyshev embedded block 1st kind degree 1 vmult: OK
+  Chebyshev embedded block 1st kind degree 1 step: OK
+  Chebyshev embedded block 1st kind degree 1 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 2 vmult: OK
+  Chebyshev embedded block 1st kind degree 2 step: OK
+  Chebyshev embedded block 1st kind degree 2 last residual norm: OK
+  Chebyshev embedded block 1st kind degree 4 vmult: OK
+  Chebyshev embedded block 1st kind degree 4 step: OK
+  Chebyshev embedded block 1st kind degree 4 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 1 vmult: OK
+  Chebyshev embedded block 4th kind degree 1 step: OK
+  Chebyshev embedded block 4th kind degree 1 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 2 vmult: OK
+  Chebyshev embedded block 4th kind degree 2 step: OK
+  Chebyshev embedded block 4th kind degree 2 last residual norm: OK
+  Chebyshev embedded block 4th kind degree 4 vmult: OK
+  Chebyshev embedded block 4th kind degree 4 step: OK
+  Chebyshev embedded block 4th kind degree 4 last residual norm: OK
+  eliminated constraints: 2763 constrained DoFs, vector size 17280 vs. 20043
+  eliminated constraints: vmult                 : OK
+  vmult_scratch: entries not finalized once     : 0
+  vmult_scratch: misaligned ranges              : 0
+  vmult_scratch vs. vmult                       : OK
+  eliminated constraints: inverse diagonal      : OK
+  eliminated constraints: block batches         : OK
+  eliminated constraints: vectorized block inverse: OK
+

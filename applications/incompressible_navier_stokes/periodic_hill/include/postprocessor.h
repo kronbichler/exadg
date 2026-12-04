@@ -40,6 +40,11 @@ struct MyPostProcessorData
   PostProcessorData<dim>          pp_data;
   MeanVelocityCalculatorData<dim> mean_velocity_data;
   LinePlotDataStatistics<dim>     line_plot_data;
+
+  // Whether the flow rate is computed with the dealii::MatrixFree-based MeanVelocityCalculator,
+  // which is the case for all operators except the consistent splitting extruded one, which
+  // integrates the velocity of its momentum operator directly.
+  bool flow_rate_with_matrix_free = true;
 };
 
 template<int dim, typename Number>
@@ -101,6 +106,22 @@ public:
                                              *consistent_splitting_operator->momentum_operator);
     else
       line_plot_calculator_statistics->setup(my_pp_data.line_plot_data);
+  }
+
+  bool
+  requires_matrix_free() const override
+  {
+    return Base::requires_matrix_free() or
+           (my_pp_data.mean_velocity_data.calculate and my_pp_data.flow_rate_with_matrix_free);
+  }
+
+  bool
+  needs_velocity_vector(double const time, types::time_step const time_step_number) const override
+  {
+    // with the consistent splitting operator, the flow rate and the line
+    // plot statistics read the velocity of the momentum operator directly
+    return consistent_splitting_operator == nullptr ||
+           Base::needs_velocity_vector(time, time_step_number);
   }
 
   bool
@@ -196,6 +217,13 @@ private:
     AssertThrow(consistent_splitting_operator->momentum_operator.get() != nullptr,
                 dealii::ExcNotImplemented());
     const auto & momentum_op = *consistent_splitting_operator->momentum_operator;
+
+    // the evaluation of the convective term at the end of the time step
+    // computes the integral as a by-product, so use that one if available
+    dealii::Tensor<1, dim, double> integral;
+    if(momentum_op.get_velocity_integral(*consistent_splitting_operator->velocity_vector, integral))
+      return integral[0];
+
     std::array<unsigned int, dealii::VectorizedArray<Number>::size()>              indices;
     dealii::AlignedVector<dealii::Tensor<1, dim, dealii::VectorizedArray<Number>>> velocities;
     Number                                                                         sum = 0;
@@ -210,7 +238,7 @@ private:
       momentum_op.evaluate_field(*consistent_splitting_operator->velocity_vector,
                                  indices,
                                  velocities,
-                                 true);
+                                 /* multiply_by_JxW */ true);
       dealii::VectorizedArray<Number> cell_sum = 0;
       for(const auto & velocity : velocities)
         cell_sum += velocity[0];
@@ -224,7 +252,7 @@ private:
   }
 
   void
-  write_flow_rate_output(Number const & value, double const & time, bool const force_write) const
+  write_flow_rate_output(Number const value, double const time, bool const force_write) const
   {
     // write output file
     if(consistent_splitting_operator and my_pp_data.mean_velocity_data.write_to_file == true and

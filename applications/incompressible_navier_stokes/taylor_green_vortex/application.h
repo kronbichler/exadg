@@ -115,6 +115,10 @@ public:
       prm.add_parameter("ReynoldsNumber", Re, "Reynolds number (ignored if Inviscid = true)");
       prm.add_parameter("WriteRestart", write_restart, "Should restart files be written?");
       prm.add_parameter("ReadRestart", read_restart, "Is this a restarted simulation?");
+      prm.add_parameter("CFL",
+                        cfl,
+                        "Courant number of the adaptive time step selection.",
+                        dealii::Patterns::Double(0.0));
     }
     prm.leave_subsection();
   }
@@ -166,7 +170,7 @@ private:
     this->param.calculation_of_time_step_size          = TimeStepCalculation::CFL;
     this->param.adaptive_time_stepping_limiting_factor = 3.0;
     this->param.max_velocity                           = max_velocity;
-    this->param.cfl                                    = 0.4;
+    this->param.cfl                                    = cfl;
     this->param.cfl_exponent_fe_degree_velocity        = 1.5;
     this->param.time_step_size                         = 1.0e-3;
 
@@ -236,7 +240,7 @@ private:
 
     // pressure Poisson equation
     this->param.solver_data_pressure_poisson =
-      SolverData(1000, ABS_TOL, REL_TOL, LinearSolver::CG, 100);
+      SolverData(1000, ABS_TOL, 100 * REL_TOL, LinearSolver::CG, 100);
     this->param.preconditioner_pressure_poisson      = PreconditionerPressurePoisson::Multigrid;
     this->param.multigrid_data_pressure_poisson.type = MultigridType::cphMG;
 
@@ -261,7 +265,7 @@ private:
                    ABS_TOL,
                    REL_TOL,
                    this->param.treatment_of_convective_term == TreatmentOfConvectiveTerm::Explicit ?
-                     LinearSolver::CG :
+                     LinearSolver::Chebyshev :
                      LinearSolver::GMRES);
       this->param.preconditioner_momentum =
         this->param.spatial_discretization == SpatialDiscretization::L2 ?
@@ -554,9 +558,12 @@ private:
   // viscosity
   double viscosity = inviscid ? 0.0 : V_0 * L / Re;
 
+  // Courant number of the adaptive time step selection
+  double cfl = 0.37;
+
   // solver tolerances
   double const ABS_TOL = 1.e-12;
-  double const REL_TOL = 1.e-3;
+  double const REL_TOL = 1.e-8;
 
   double const ABS_TOL_LINEAR = 1.e-12;
   double const REL_TOL_LINEAR = 1.e-2;
