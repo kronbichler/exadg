@@ -296,6 +296,13 @@ private:
   // signs of eigenvalues below the interval, see momentum_step()
   static constexpr double chebyshev_target_failure_rate = 0.1;
 
+  // Interval in time steps of the CG solves in place of Chebyshev for new
+  // eigenvalue estimates, and the minimal reduction of the residual of
+  // these solves (as well as of those at the start and after divergence),
+  // to have enough iterations for an estimate
+  static constexpr unsigned int chebyshev_refresh_interval      = 128;
+  static constexpr double       chebyshev_refresh_min_reduction = 1e-3;
+
   // Diagnostics of the momentum solver with Chebyshev, accumulated during
   // the run (independent of its length) and printed in print_iterations().
   // One record per time step, see record_momentum_solve().
@@ -316,9 +323,15 @@ private:
     bool   diverged       = false;
     bool   narrow         = false; // evidence for eigenvalues below the interval
     double time_chebyshev = 0;
+    // residual of the initial guess over the target residual
+    double required_reduction = 0;
     // CG solve after Chebyshev (fallback) or instead of Chebyshev (refresh)
     unsigned int cg_iterations = 0;
     double       time_cg       = 0;
+    // smallest Ritz value of a CG solve in place of Chebyshev over the
+    // analytical lower bound of the eigenvalues, to compare with 'factor' of
+    // the Chebyshev solves (zero if CG did too few iterations)
+    double ritz_factor = 0;
   };
   void
   record_momentum_solve(const MomentumSolveRecord & record);
@@ -337,6 +350,8 @@ private:
     unsigned int  n_refresh      = 0;
     unsigned long sum_refresh_cg = 0;
     double        time_refresh   = 0;
+    unsigned int  n_ritz         = 0;
+    double        sum_log_ritz   = 0;
 
     void
     merge(const ChebyshevWindow & other);
@@ -347,6 +362,11 @@ private:
   std::vector<std::array<unsigned long, 2>>     chebyshev_degree_counts;
   std::array<unsigned long, 7>                  chebyshev_surplus_histogram = {};
   std::array<Utilities::StatisticalQuantity, 2> stat_chebyshev_offset;
+  // required reduction of the Chebyshev solves after a step that reached the
+  // target (index 0) and after one that missed it without CG (index 1), to
+  // see how a miss feeds into the initial guess of the next step
+  std::array<Utilities::StatisticalQuantity, 2> stat_chebyshev_reduction_after;
+  bool                                          chebyshev_previous_missed = false;
 
   double factor_cfl;
 
@@ -363,6 +383,9 @@ private:
   // former (bin limits in pressure_first_vcycle_bins, last bin open)
   Utilities::StatisticalQuantity stat_pressure_first_vcycle_vs_target;
   Utilities::StatisticalQuantity stat_pressure_first_vcycle_reduction;
+  // actual residual of the initial guess over the residual of the fit of
+  // the projection, which does not see the errors of the previous solves
+  Utilities::StatisticalQuantity stat_pressure_initial_vs_fit;
   std::vector<double>            pressure_first_vcycle_bins;
   std::vector<unsigned long>     pressure_first_vcycle_histogram;
   std::vector<double>            pressure_residual_history;

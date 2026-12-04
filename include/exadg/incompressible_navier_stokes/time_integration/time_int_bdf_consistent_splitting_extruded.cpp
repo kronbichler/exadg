@@ -897,6 +897,16 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::pressure_step()
                              pressure_first_vcycle_bins.begin();
     ++pressure_first_vcycle_histogram[bin];
   }
+  // The history of the projection stores the right-hand sides of the
+  // previous steps in place of the products of the matrix with their
+  // solutions, which differ by the final residuals of those solves. The fit
+  // residual therefore misses the solver errors of the previous steps,
+  // whereas the first entry of the CG history is the actual residual of the
+  // initial guess. A ratio well above one means that the solver errors
+  // dominate the initial residual.
+  if(!pressure_residual_history.empty() && extrapolate_accuracy.second > 0.)
+    stat_pressure_initial_vs_fit.add_sample(pressure_residual_history[0] /
+                                            extrapolate_accuracy.second);
   if(n_iter.second > extrapolate_accuracy.first * this->param.solver_data_pressure_poisson.rel_tol)
   {
     dealii::SolverControl        control(this->param.solver_data_pressure_poisson.max_iter,
@@ -1428,11 +1438,13 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
                                    "gradient (CG) and the Chebyshev solver are implemented."));
 
     // In the startup phase or at certain times, run the CG solver even if
-    // Chebyshev was set as the solver. From time to time (i.e., every 64
-    // steps), we would like to get a new eigenvalue estimate.
+    // Chebyshev was set as the solver. From time to time (i.e., every
+    // 'chebyshev_refresh_interval' steps), we would like to get a new
+    // eigenvalue estimate.
     const bool try_chebyshev_solver =
       this->param.solver_data_momentum.linear_solver == LinearSolver::Chebyshev &&
-      this->get_time_step_number() > 10 && this->get_time_step_number() % 64 != 0 &&
+      this->get_time_step_number() > 10 &&
+      this->get_time_step_number() % chebyshev_refresh_interval != 0 &&
       momentum_solver_chebyshev != nullptr;
 
     // An unclamped target reduction above 2 (very good initial guess) would
@@ -1510,8 +1522,9 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
       solve_time += elapsed_time;
       stat_momentum_time_solve_chebyshev.add_sample(elapsed_time);
       stat_momentum_iterations_cheby.add_sample(n_iterations);
-      record.degree         = n_iterations;
-      record.time_chebyshev = elapsed_time;
+      record.degree             = n_iterations;
+      record.time_chebyshev     = elapsed_time;
+      record.required_reduction = 1. / target_reduction;
       timer2.restart();
     }
     else
@@ -1590,8 +1603,20 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
 
     if(need_cg_solver)
     {
-      dealii::SolverControl control(this->param.solver_data_momentum.max_iter,
-                                    absolute_residual_target);
+      // The CG solves in place of Chebyshev (startup, refresh, after
+      // divergence) provide the eigenvalue estimates, which need enough
+      // iterations. With a good initial guess, the regular tolerance is
+      // often met after a few iterations only, so these solves also reduce
+      // the residual by at least 'chebyshev_refresh_min_reduction'. The
+      // fallback after a failed Chebyshev solve uses the regular tolerance.
+      const bool cg_for_eigenvalues =
+        this->param.solver_data_momentum.linear_solver == LinearSolver::Chebyshev &&
+        !try_chebyshev_solver;
+      const double cg_tolerance =
+        cg_for_eigenvalues ?
+          std::min(absolute_residual_target, chebyshev_refresh_min_reduction * initial_residual) :
+          absolute_residual_target;
+      dealii::SolverControl control(this->param.solver_data_momentum.max_iter, cg_tolerance);
 
       double                            min_eig = 0.0, max_eig = 0.0;
       dealii::SolverCG<VectorTypeFloat> solver_cg(control, vector_memory_momentum);
@@ -1701,6 +1726,9 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
       stat_momentum_time_solve_cg.add_sample(elapsed_time);
       record.cg_iterations = control.last_step();
       record.time_cg       = elapsed_time;
+      if(cg_for_eigenvalues && control.last_step() >= min_eigenvalue_iterations && min_eig > 0. &&
+         min_eig_estimate > 0.)
+        record.ritz_factor = min_eig / min_eig_estimate;
       timer2.restart();
     }
     if(this->param.solver_data_momentum.linear_solver == LinearSolver::Chebyshev)
@@ -2424,6 +2452,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::print_iterations() const
   stat_pressure_time_solve.print_statistics(this->pcout, "P time solve [s]", 25, &this->mpi_comm);
   stat_pressure_first_vcycle_vs_target.print_statistics(this->pcout, "P res 1st Vc / target", 25);
   stat_pressure_first_vcycle_reduction.print_statistics(this->pcout, "P reduction 1st Vc", 25);
+  stat_pressure_initial_vs_fit.print_statistics(this->pcout, "P initial / fit residual", 25);
   {
     unsigned long n_total = 0;
     for(const unsigned long count : pressure_first_vcycle_histogram)
@@ -2526,6 +2555,8 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::ChebyshevWindow::merge(
   n_refresh += other.n_refresh;
   sum_refresh_cg += other.sum_refresh_cg;
   time_refresh += other.time_refresh;
+  n_ritz += other.n_ritz;
+  sum_log_ritz += other.sum_log_ritz;
 }
 
 
@@ -2594,12 +2625,21 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::record_momentum_solve(
 
     if(std::isfinite(record.offset))
       stat_chebyshev_offset[(record.degree - 1) % 2].add_sample(record.offset);
+
+    stat_chebyshev_reduction_after[chebyshev_previous_missed].add_sample(record.required_reduction);
+    chebyshev_previous_missed = record.accepted;
   }
   else if(record.cg_iterations > 0)
   {
     ++window.n_refresh;
     window.sum_refresh_cg += record.cg_iterations;
     window.time_refresh += record.time_cg;
+    if(record.ritz_factor > 0)
+    {
+      ++window.n_ritz;
+      window.sum_log_ritz += std::log(record.ritz_factor);
+    }
+    chebyshev_previous_missed = false;
   }
 }
 
@@ -2630,7 +2670,8 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::print_chebyshev_statistics()
   out << std::fixed << std::setprecision(1);
 
   out << "  Chebyshev solver of momentum step: " << total.n_solves << " solves, " << total.n_refresh
-      << " CG-only solves (start, every 64th step, after divergence)" << std::endl;
+      << " CG-only solves (start, every " << chebyshev_refresh_interval
+      << "th step, after divergence)" << std::endl;
   out << "    outcome: "
       << percent(total.n_solves - total.n_accepted - total.n_fallback, total.n_solves)
       << "% reach the target, " << percent(total.n_accepted, total.n_solves)
@@ -2661,6 +2702,12 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::print_chebyshev_statistics()
           << momentum_chebyshev_offset_mean[p] << " +- "
           << std::sqrt(momentum_chebyshev_offset_variance[p]) << std::endl;
 
+  if(stat_chebyshev_reduction_after[0].get_n_samples() > 0 &&
+     stat_chebyshev_reduction_after[1].get_n_samples() > 0)
+    out << "    required reduction r_start / target (geometric mean): after a step reaching "
+        << "the target " << stat_chebyshev_reduction_after[0].get_geometric_mean()
+        << ", after a missed one " << stat_chebyshev_reduction_after[1].get_geometric_mean() << " ("
+        << stat_chebyshev_reduction_after[1].get_n_samples() << " solves)" << std::endl;
   out << std::setprecision(1);
   out << "    surplus iterations of final iterate (estimate, < 0: target missed):" << std::endl
       << "     ";
@@ -2680,8 +2727,8 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::print_chebyshev_statistics()
           << percent(chebyshev_degree_counts[d][1], chebyshev_degree_counts[d][0]) << ")";
   out << std::endl;
 
-  out << "    time steps      solves  degree  fallb%  narrow%  surplus  kappa  factor  CG-only  "
-      << "ms/it" << std::endl;
+  out << "    time steps      solves  degree  fallb%  narrow%  surplus  kappa  factor    Ritz  "
+      << "CG-only  ms/it" << std::endl;
   for(const ChebyshevWindow & w : chebyshev_windows)
   {
     std::ostringstream steps;
@@ -2696,7 +2743,12 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::print_chebyshev_statistics()
           << std::exp(w.sum_log_factor / w.n_solves) << std::setprecision(1);
     else
       out << std::setw(57) << "";
-    out << std::setw(9);
+    out << std::setw(8) << std::setprecision(2);
+    if(w.n_ritz > 0)
+      out << std::exp(w.sum_log_ritz / w.n_ritz);
+    else
+      out << "-";
+    out << std::setprecision(1) << std::setw(9);
     if(w.n_refresh > 0)
       out << double(w.sum_refresh_cg) / w.n_refresh;
     else
