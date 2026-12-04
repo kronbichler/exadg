@@ -98,19 +98,22 @@ fit_pressure_history(std::vector<VectorTypeFloat> & pressure_matvec,
 
 // Linear combination of the pressure history with the coefficients 'alpha'
 // of fit_pressure_history() on the entries [begin, end): the previous
-// solution is read from pressure_np, stored in pressure[0] in single
-// precision, and that value is used in the combination, so the result is
-// the same as with a separate copy of the previous solution into the
-// history before the projection.
-template<typename VectorType, typename VectorTypeFloat>
+// solution is read from pressure_np and stored in pressure[0], and that
+// value is used in the combination, so the result is the same as with a
+// separate copy of the previous solution into the history before the
+// projection. The history is kept in double precision: rounding the full
+// pressure to single precision changes its residual by about the solver
+// tolerance, which the coefficients of the combination amplify into a floor
+// of the initial residual several times the tolerance.
+template<typename VectorType, typename VectorTypeHistory>
 void
-extrapolate_pressure_range(unsigned int const             begin,
-                           unsigned int const             end,
-                           std::vector<double> const &    alpha,
-                           std::vector<VectorTypeFloat> & pressure,
-                           VectorType &                   pressure_np)
+extrapolate_pressure_range(unsigned int const               begin,
+                           unsigned int const               end,
+                           std::vector<double> const &      alpha,
+                           std::vector<VectorTypeHistory> & pressure,
+                           VectorType &                     pressure_np)
 {
-  using Number                            = typename VectorTypeFloat::value_type;
+  using Number                            = typename VectorTypeHistory::value_type;
   unsigned int const            n_vectors = alpha.size();
   Number *                      previous  = pressure[0].begin();
   double *                      result    = pressure_np.begin();
@@ -407,14 +410,6 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::allocate_vectors()
   // velocity
   pde_operator->initialize_vector_velocity(velocity_np);
 
-  // pressure
-  pde_operator->initialize_vector_pressure(pressure_np);
-  pde_operator->initialize_vector_pressure(pressure_rhs);
-  for(VectorType & vector : divergences)
-    pde_operator->initialize_vector_pressure(vector);
-  for(VectorType & vector : convective_divergence_rhs)
-    pde_operator->initialize_vector_pressure(vector);
-
   // do test for matrix-free operator of optimized kind
   const std::vector<unsigned int> cell_vectorization_category =
     Helper::compute_vectorization_category(pde_operator->get_dof_handler_u().get_triangulation());
@@ -599,8 +594,15 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::allocate_vectors()
         PreconditionerSmoother::BlockJacobi,
       this->param.solver_settings_extruded);
 
+  // pressure vectors
+  laplace_op->initialize_dof_vector(pressure_np);
+  laplace_op->initialize_dof_vector(pressure_rhs);
+  for(VectorType & vector : divergences)
+    laplace_op->initialize_dof_vector(vector);
+  for(VectorType & vector : convective_divergence_rhs)
+    laplace_op->initialize_dof_vector(vector);
   for(unsigned int i = 0; i < pressure.size(); ++i)
-    poisson_preconditioner->get_dg_matrix().initialize_dof_vector(pressure[i]);
+    laplace_op->initialize_dof_vector(pressure[i]);
   for(unsigned int i = 0; i < pressure_matvec.size(); ++i)
     poisson_preconditioner->get_dg_matrix().initialize_dof_vector(pressure_matvec[i]);
 
@@ -818,7 +820,10 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::pressure_step()
     if(this->get_time_step_number() == 1)
     {
       pressure[0].copy_locally_owned_data_from(pressure_np);
-      poisson_preconditioner->get_dg_matrix().vmult(pressure_matvec[0], pressure[0]);
+      VectorTypeFloat pressure_float;
+      poisson_preconditioner->get_dg_matrix().initialize_dof_vector(pressure_float);
+      pressure_float.copy_locally_owned_data_from(pressure_np);
+      poisson_preconditioner->get_dg_matrix().vmult(pressure_matvec[0], pressure_float);
     }
     // the right-hand side is stored in pressure_matvec.back() within the
     // fit; the linear combination is computed within the residual below
@@ -1933,7 +1938,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::extrapolation_diagnostic()
   dealii::Timer timer;
 
   // At this point, velocity[0..order-1] holds u^n, u^{n-1}, ..., solution_rt
-  // holds u^{n+1}, pressure[0..order-1] holds p^n, ... in single precision and
+  // holds u^{n+1}, pressure[0..order-1] holds p^n, ... and
   // pressure_np holds p^{n+1}. The extrapolation uses the coefficients of the
   // explicit convective term of this step.
   unsigned int const order = this->extra.get_order();

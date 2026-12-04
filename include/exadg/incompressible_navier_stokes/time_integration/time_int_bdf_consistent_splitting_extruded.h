@@ -239,7 +239,9 @@ private:
   VectorType pressure_np;  // mf vector
   VectorType pressure_rhs; // mf vector, do not serialize
 
-  std::vector<VectorTypeFloat> pressure;        // `dg_matrix` vector
+  // history of the pressure solutions in double precision, see
+  // extrapolate_pressure_range()
+  std::vector<VectorType>      pressure;        // `dg_matrix` vector
   std::vector<VectorTypeFloat> pressure_matvec; // `dg_matrix` vector
 
   // coefficients of the projection of the pressure history and the vectors
