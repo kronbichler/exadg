@@ -54,7 +54,7 @@ namespace
 // time steps in 'pressure', with the products with the matrix in
 // 'pressure_matvec', onto the right-hand side 'rhs', see
 // compute_least_squares_fit(): computes the coefficients 'alpha' of the
-// linear combination, applied by extrapolate_pressure_range(). The copy of
+// linear combination, applied in pressure_step(). The copy of
 // the right-hand side to pressure_matvec.back(), which becomes the product
 // of the new solution in the history, is fused into the sweep computing the
 // inner products, block by block while still in cache. Returns the norm of
@@ -94,58 +94,6 @@ fit_pressure_history(std::vector<VectorTypeFloat> & pressure_matvec,
 
   alpha.resize(n_vectors);
   return do_compute_least_squares_fit(rhs.get_mpi_communicator(), local_sums, alpha);
-}
-
-// Linear combination of the pressure history with the coefficients 'alpha'
-// of fit_pressure_history() on the entries [begin, end): the previous
-// solution is read from pressure_np and stored in pressure[0], and that
-// value is used in the combination, so the result is the same as with a
-// separate copy of the previous solution into the history before the
-// projection. The history is kept in double precision: rounding the full
-// pressure to single precision changes its residual by about the solver
-// tolerance, which the coefficients of the combination amplify into a floor
-// of the initial residual several times the tolerance.
-template<typename VectorType, typename VectorTypeHistory>
-void
-extrapolate_pressure_range(unsigned int const               begin,
-                           unsigned int const               end,
-                           std::vector<double> const &      alpha,
-                           std::vector<VectorTypeHistory> & pressure,
-                           VectorType &                     pressure_np)
-{
-  using Number                            = typename VectorTypeHistory::value_type;
-  unsigned int const            n_vectors = alpha.size();
-  Number *                      previous  = pressure[0].begin();
-  double *                      result    = pressure_np.begin();
-  std::array<Number const *, 5> p         = {};
-  for(unsigned int j = 0; j < n_vectors; ++j)
-    p[j] = pressure[j].begin();
-  auto const combine = [&](auto n_tag) {
-    constexpr unsigned int n = decltype(n_tag)::value;
-    std::array<double, 5>  a = {};
-    for(unsigned int j = 0; j < n; ++j)
-      a[j] = alpha[j];
-    DEAL_II_OPENMP_SIMD_PRAGMA
-    for(unsigned int i = begin; i < end; ++i)
-    {
-      Number const old = result[i];
-      previous[i]      = old;
-      double sum       = a[0] * old;
-      for(unsigned int j = 1; j < n; ++j)
-        sum += a[j] * p[j][i];
-      result[i] = sum;
-    }
-  };
-  if(n_vectors == 1)
-    combine(std::integral_constant<unsigned int, 1>());
-  else if(n_vectors == 2)
-    combine(std::integral_constant<unsigned int, 2>());
-  else if(n_vectors == 3)
-    combine(std::integral_constant<unsigned int, 3>());
-  else if(n_vectors == 4)
-    combine(std::integral_constant<unsigned int, 4>());
-  else
-    combine(std::integral_constant<unsigned int, 5>());
 }
 
 // Square of the l2 norm of the entries [begin, end) of a vector, as a sum of
@@ -366,7 +314,6 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::write_vector_norms() const
                 << "\n";
   }
 
-  this->pcout << "pressure_np.l2_norm() = " << pressure_np.l2_norm() << "\n";
   for(unsigned int i = 0; i < pressure.size(); ++i)
   {
     this->pcout << "pressure[" << i << "].l2_norm() = " << pressure[i].l2_norm() << "\n";
@@ -595,7 +542,6 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::allocate_vectors()
       this->param.solver_settings_extruded);
 
   // pressure vectors
-  laplace_op->initialize_dof_vector(pressure_np);
   laplace_op->initialize_dof_vector(pressure_rhs);
   for(VectorType & vector : divergences)
     laplace_op->initialize_dof_vector(vector);
@@ -631,7 +577,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::initialize_current_solution(
   if(this->param.ale_formulation)
     this->helpers_ale->move_grid(this->get_time());
 
-  pde_operator->prescribe_initial_conditions(velocity_np, pressure_np, this->get_time());
+  pde_operator->prescribe_initial_conditions(velocity_np, pressure[0], this->get_time());
   op_rt->copy_mf_to_this_vector(velocity_np, velocity[0]);
   velocity_red[0].copy_locally_owned_data_from(velocity[0]);
 
@@ -659,7 +605,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::initialize_former_multistep_
 
     VectorType tmp_velocity, tmp_pressure;
     tmp_velocity.reinit(velocity_np);
-    tmp_pressure.reinit(pressure_np);
+    tmp_pressure.reinit(pressure[0]);
     pde_operator->prescribe_initial_conditions(tmp_velocity,
                                                tmp_pressure,
                                                this->get_previous_time(i));
@@ -667,8 +613,8 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::initialize_former_multistep_
     // Copy vectors of `VectorType` to RT vector type.
     op_rt->copy_mf_to_this_vector(tmp_velocity, velocity[i]);
 
-    // Convert `VectorType` to `VectorTypeFloat`, `pressure` has a fixed size unrelated to the
-    // extrapolation/integration order. Fill the entries that correspond to `velocity`.
+    // `pressure` has a fixed size unrelated to the extrapolation/integration
+    // order. Fill the entries that correspond to `velocity`.
     pressure[i].copy_locally_owned_data_from(tmp_pressure);
 
     // Construct pressure Neumann data vector, which has a number of entries depending on
@@ -700,7 +646,7 @@ template<int dim, typename Number>
 typename TimeIntBDFConsistentSplittingExtruded<dim, Number>::VectorType const &
 TimeIntBDFConsistentSplittingExtruded<dim, Number>::get_pressure() const
 {
-  return pressure_np;
+  return pressure[0];
 }
 
 template<int dim, typename Number>
@@ -708,14 +654,14 @@ typename TimeIntBDFConsistentSplittingExtruded<dim, Number>::VectorType const &
 TimeIntBDFConsistentSplittingExtruded<dim, Number>::get_pressure(const unsigned int i) const
 {
   AssertThrow(i == 0, dealii::ExcNotImplemented());
-  return pressure_np;
+  return pressure[0];
 }
 
 template<int dim, typename Number>
 typename TimeIntBDFConsistentSplittingExtruded<dim, Number>::VectorType const &
 TimeIntBDFConsistentSplittingExtruded<dim, Number>::get_pressure_np() const
 {
-  return pressure_np;
+  return pressure[0];
 }
 
 template<int dim, typename Number>
@@ -800,6 +746,12 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::pressure_step()
 {
   dealii::Timer timer;
 
+  // The new solution is computed in the slot of the oldest solution of the
+  // history, pressure.back(), which the initial guess overwrites entry by
+  // entry after reading it; prepare_vectors_for_next_timestep() moves it to
+  // the front. The previous solution p^n is in pressure[0].
+  VectorType & pressure_np = pressure.back();
+
   // Compute right-hand-side vector
   rhs_pressure(pressure_rhs);
 
@@ -819,15 +771,20 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::pressure_step()
     // right-hand side vectors.
     if(this->get_time_step_number() == 1)
     {
-      pressure[0].copy_locally_owned_data_from(pressure_np);
       VectorTypeFloat pressure_float;
       poisson_preconditioner->get_dg_matrix().initialize_dof_vector(pressure_float);
-      pressure_float.copy_locally_owned_data_from(pressure_np);
+      pressure_float.copy_locally_owned_data_from(pressure[0]);
       poisson_preconditioner->get_dg_matrix().vmult(pressure_matvec[0], pressure_float);
     }
     // the right-hand side is stored in pressure_matvec.back() within the
     // fit; the linear combination is computed within the residual below
     extrapolate_accuracy = fit_pressure_history(pressure_matvec, pressure_rhs, pressure_alpha);
+  }
+  else
+  {
+    // initial guess p^n, copied into pressure.back() by the combination
+    // below
+    pressure_alpha.assign(1, 1.);
   }
   const double t_extrapol = timer2.wall_time();
   stat_pressure_time_projection.add_sample(t_extrapol);
@@ -851,14 +808,13 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::pressure_step()
     // Residual of the initial guess in double precision, converted to single
     // precision as the right-hand side of CG. The initial guess of the
     // projection is computed right before the cell loop reads the entries,
-    // with the previous solution stored in pressure[0] at the same time, to
-    // benefit from data locality, as for the momentum step.
-    const bool extrapolate = this->use_extrapolation;
+    // to benefit from data locality, as for the momentum step. The result
+    // aliases the last vector of the combination, pressure.back(), which is
+    // safe as every entry is read before it is written.
     laplace_op->vmult_scratch(
       pressure_np,
       [&](const unsigned int begin, const unsigned int end) {
-        if(extrapolate)
-          extrapolate_pressure_range(begin, end, pressure_alpha, pressure, pressure_np);
+        extrapolate_vectors_range<false>(begin, end, pressure_alpha, pressure, pressure_np);
       },
       [&](const unsigned int begin, const unsigned int end, const Number * matvec) {
         DEAL_II_OPENMP_SIMD_PRAGMA
@@ -1042,6 +998,9 @@ void
 TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
 {
   dealii::Timer timer;
+
+  // new pressure p^{n+1} of pressure_step()
+  VectorType const & pressure_np = pressure.back();
 
   // in case we need to iteratively solve a linear or nonlinear system of equations
   if(this->param.viscous_problem() or this->param.non_explicit_convective_problem())
@@ -1939,11 +1898,13 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::extrapolation_diagnostic()
 
   // At this point, velocity[0..order-1] holds u^n, u^{n-1}, ..., solution_rt
   // holds u^{n+1}, pressure[0..order-1] holds p^n, ... and
-  // pressure_np holds p^{n+1}. The extrapolation uses the coefficients of the
-  // explicit convective term of this step.
+  // pressure.back() holds p^{n+1}. The extrapolation uses the coefficients of
+  // the explicit convective term of this step.
   unsigned int const order = this->extra.get_order();
   if(order == 0)
     return;
+  AssertThrow(order < pressure.size(), dealii::ExcNotImplemented());
+  VectorType const & pressure_np = pressure.back();
 
   auto const &       mf     = pde_operator->get_matrix_free();
   unsigned int const dof_u  = pde_operator->get_dof_index_velocity();
@@ -1954,16 +1915,17 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::extrapolation_diagnostic()
   unsigned int const quad_p = quad_u;
 
   // vectors: 0: extrapolation error u (RT layout), 1: increment u (RT layout),
-  // 2-4: mf layout of error, increment, solution of u, 5-6: error and
-  // increment of p
+  // 2-4: mf layout of error, increment, solution of u, 5-7: error, increment
+  // and solution of p in mf layout (the pressure vectors of the Laplace
+  // operator have no ghost entries)
   if(extrap_diag_vectors.empty())
   {
-    extrap_diag_vectors.resize(7);
+    extrap_diag_vectors.resize(8);
     extrap_diag_vectors[0].reinit(solution_rt);
     extrap_diag_vectors[1].reinit(solution_rt);
     for(unsigned int i = 2; i < 5; ++i)
       mf.initialize_dof_vector(extrap_diag_vectors[i], dof_u);
-    for(unsigned int i = 5; i < 7; ++i)
+    for(unsigned int i = 5; i < 8; ++i)
       mf.initialize_dof_vector(extrap_diag_vectors[i], dof_p);
     extrap_diag_histograms.assign(4, std::vector<unsigned long>(extrap_diag_n_bins));
     extrap_diag_first_step = this->get_time_step_number();
@@ -1997,10 +1959,10 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::extrapolation_diagnostic()
       err.local_element(i) = extrapolated - pressure_np.local_element(i);
       inc.local_element(i) = pressure_np.local_element(i) - pressure[0].local_element(i);
     }
+    extrap_diag_vectors[7].copy_locally_owned_data_from(pressure_np);
   }
-  for(unsigned int i = 2; i < 7; ++i)
+  for(unsigned int i = 2; i < 8; ++i)
     extrap_diag_vectors[i].update_ghost_values();
-  pressure_np.update_ghost_values();
 
   // per-cell integrals: 0: volume, 1: |e_u|^2, 2: |d_u|^2, 3: |u|^2,
   // 4: e_p, 5: e_p^2, 6: d_p, 7: d_p^2, 8: p, 9: p^2, 10-12: x*volume;
@@ -2066,7 +2028,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::extrapolation_diagnostic()
       }
       fe_p.reinit(cell);
       std::array<VectorType const *, 3> p_vectors = {
-        {&extrap_diag_vectors[5], &extrap_diag_vectors[6], &pressure_np}};
+        {&extrap_diag_vectors[5], &extrap_diag_vectors[6], &extrap_diag_vectors[7]}};
       for(unsigned int v = 0; v < 3; ++v)
       {
         fe_p.read_dof_values(*p_vectors[v]);
@@ -2088,9 +2050,8 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::extrapolation_diagnostic()
       }
     }
   }
-  for(unsigned int i = 2; i < 7; ++i)
+  for(unsigned int i = 2; i < 8; ++i)
     extrap_diag_vectors[i].zero_out_ghost_values();
-  pressure_np.zero_out_ghost_values();
 
   MPI_Comm const                comm   = solution_rt.get_mpi_communicator();
   std::array<double, n_entries> global = {};
@@ -2968,7 +2929,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::write_restart_vectors() cons
     pde_operator->get_constraint_u().distribute(velocity_copied[i]);
     vectors_velocity.push_back(&velocity_copied[i]);
   }
-  vectors_pressure.push_back(&pressure_np);
+  vectors_pressure.push_back(&pressure[0]);
 
   this->operator_base->serialize_vectors(vectors_velocity, vectors_pressure);
 }
@@ -2996,7 +2957,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::read_restart_vectors()
   {
     vectors_velocity_ptr.push_back(&vectors_velocity[i]);
   }
-  vectors_pressure_ptr.push_back(&pressure_np);
+  vectors_pressure_ptr.push_back(&pressure[0]);
 
   this->operator_base->deserialize_vectors(vectors_velocity_ptr, vectors_pressure_ptr);
 

@@ -236,12 +236,16 @@ private:
   std::vector<VectorTypeFloat> velocity_red;    // `op_rt_float` vector
   std::vector<VectorTypeFloat> velocity_matvec; // `op_rt_float` vector
 
-  VectorType pressure_np;  // mf vector
-  VectorType pressure_rhs; // mf vector, do not serialize
+  VectorType pressure_rhs; // `laplace_op` vector, do not serialize
 
-  // history of the pressure solutions in double precision, see
-  // extrapolate_pressure_range()
-  std::vector<VectorType>      pressure;        // `dg_matrix` vector
+  // history of the pressure solutions in double precision: rounding the
+  // full pressure to single precision changes its residual by about the
+  // solver tolerance, which the coefficients of the projection amplify into
+  // a floor of the initial residual. pressure[0] holds the current solution
+  // p^n, pressure[i] holds p^{n-i}; pressure_step() computes p^{n+1} in
+  // pressure.back(), which prepare_vectors_for_next_timestep() moves to the
+  // front.
+  std::vector<VectorType>      pressure;        // `laplace_op` vector
   std::vector<VectorTypeFloat> pressure_matvec; // `dg_matrix` vector
 
   // coefficients of the projection of the pressure history and the vectors
@@ -249,8 +253,8 @@ private:
   std::vector<double>     pressure_alpha;
   VectorTypeFloat         pressure_residual_cg;
   VectorTypeFloat         pressure_update_cg;
-  std::vector<VectorType> convective_divergence_rhs; // mf vector
-  std::vector<VectorType> divergences;               // mf vector
+  std::vector<VectorType> convective_divergence_rhs; // `laplace_op` vector
+  std::vector<VectorType> divergences;               // `laplace_op` vector
   std::vector<VectorType> pressure_nbc_rhs;          // vector only living on boundary
 
   std::shared_ptr<RTOperator::RaviartThomasOperator<dim, Number>>       op_rt;
