@@ -517,12 +517,6 @@ renumber_fe_dofs_in_loop_order(DoFHandler<dim> &                      dof_handle
 
   const IndexSet &   owned   = dof_handler.locally_owned_dofs();
   const unsigned int n_owned = owned.n_elements();
-  const auto         resolve = [&](types::global_dof_index index) {
-    const auto line = constraints.get_constraint_entries(index);
-    if(line != nullptr && line->size() == 1 && (*line)[0].second == OtherNumber(1.0))
-      index = (*line)[0].first;
-    return index;
-  };
 
   // entities of a cell: start within the cell's DoFs (hierarchic order) and
   // number of DoFs
@@ -544,81 +538,109 @@ renumber_fe_dofs_in_loop_order(DoFHandler<dim> &                      dof_handle
       entities.emplace_back(fe.get_first_quad_index(0), fe.n_dofs_per_quad(0));
   }
 
-  // first DoF of an entity, i.e., the smallest index of its DoFs, which
-  // form a contiguous range (in the order of the cell, the DoFs on some
-  // faces are permuted, see LaplaceOperatorFE::reinit())
+  // The entity of each locally owned unconstrained DoF, given by the local
+  // index of its first DoF, i.e., the smallest index of the entity's DoFs,
+  // which form a contiguous range (in the order of the cell, the DoFs on
+  // some faces are permuted, see LaplaceOperatorFE::reinit()). Taken from
+  // the locally owned cells holding the DoFs directly: the targets of the
+  // constraints may be a part of an entity, like the middle DoF of a line
+  // for the identity constraint of a hanging vertex with even degree.
+  // Owned DoFs without an entity are numbered at the end.
   std::vector<types::global_dof_index> dof_indices(fe.dofs_per_cell);
-  const auto entity_first = [&](const unsigned int start, const unsigned int n) {
-    types::global_dof_index first = resolve(dof_indices[start]);
-    types::global_dof_index last  = first;
-    for(unsigned int i = 1; i < n; ++i)
+  std::vector<unsigned int>            entity_of(n_owned, numbers::invalid_unsigned_int);
+  std::vector<unsigned int>            entity_size(n_owned, 0);
+  for(const auto & cell : dof_handler.active_cell_iterators())
+    if(cell->is_locally_owned())
     {
-      const types::global_dof_index index = resolve(dof_indices[start + i]);
-      first                               = std::min(first, index);
-      last                                = std::max(last, index);
+      cell->get_dof_indices(dof_indices);
+      for(const auto & [start, n] : entities)
+      {
+        types::global_dof_index first = dof_indices[start], last = first;
+        bool                    valid = true;
+        for(unsigned int i = 0; i < n; ++i)
+        {
+          const types::global_dof_index index = dof_indices[start + i];
+          first                               = std::min(first, index);
+          last                                = std::max(last, index);
+          valid = valid && owned.is_element(index) && !constraints.is_constrained(index);
+        }
+        if(!valid)
+          continue;
+        AssertThrow(last - first + 1 == n,
+                    ExcMessage("The DoFs of each entity need to be contiguous"));
+        const unsigned int local = owned.index_within_set(first);
+        entity_size[local]       = n;
+        for(unsigned int i = 0; i < n; ++i)
+          entity_of[local + i] = local;
+      }
     }
-    AssertThrow(last - first + 1 == n, ExcMessage("The DoFs of each entity need to be contiguous"));
-    return first;
+
+  // calls 'f' with the entity of each locally owned DoF written by DoF
+  // 'index' of a cell, i.e., the DoF itself or the targets of its
+  // constraint (several for hanging nodes)
+  const auto for_each_target = [&](const types::global_dof_index index, const auto & f) {
+    const auto call = [&](const types::global_dof_index target) {
+      if(owned.is_element(target))
+      {
+        const unsigned int entity = entity_of[owned.index_within_set(target)];
+        if(entity != numbers::invalid_unsigned_int)
+          f(entity);
+      }
+    };
+    if(const auto line = constraints.get_constraint_entries(index); line != nullptr)
+    {
+      for(const auto & entry : *line)
+        call(entry.first);
+    }
+    else if(!constraints.is_constrained(index))
+      call(index);
   };
 
-  // last position in the loop writing each locally owned entity, given by
-  // the local index of its first DoF
+  // last position in the loop writing each locally owned entity
   std::vector<unsigned int> last_writer(n_owned, numbers::invalid_unsigned_int);
   for(unsigned int position = 0; position < order.size(); ++position)
     for(unsigned int v = 0; v < matrix_free.n_active_entries_per_cell_batch(order[position]); ++v)
     {
       matrix_free.get_cell_iterator(order[position], v)->get_dof_indices(dof_indices);
-      for(const auto & [start, n] : entities)
-      {
-        const types::global_dof_index first = entity_first(start, n);
-        if(owned.is_element(first) && !constraints.is_constrained(first))
-          last_writer[owned.index_within_set(first)] = position;
-      }
+      for(const types::global_dof_index index : dof_indices)
+        for_each_target(index, [&](const unsigned int entity) { last_writer[entity] = position; });
     }
 
-  // entities read by cells of other processes
+  // entities written by cells of other processes
   std::vector<unsigned char> is_imported(n_owned, 0);
   for(const auto & cell : dof_handler.active_cell_iterators())
     if(cell->is_ghost())
     {
       cell->get_dof_indices(dof_indices);
-      for(const auto & [start, n] : entities)
-      {
-        const types::global_dof_index first = entity_first(start, n);
-        if(owned.is_element(first))
-          is_imported[owned.index_within_set(first)] = 1;
-      }
+      for(const types::global_dof_index index : dof_indices)
+        for_each_target(index, [&](const unsigned int entity) { is_imported[entity] = 1; });
     }
 
   std::vector<types::global_dof_index> new_numbers(n_owned, numbers::invalid_dof_index);
-  std::vector<std::pair<unsigned int, unsigned int>> imported_entities;
-  types::global_dof_index                            counter = 0;
+  std::vector<unsigned int>            imported_entities;
+  types::global_dof_index              counter = 0;
   for(unsigned int position = 0; position < order.size(); ++position)
     for(unsigned int v = 0; v < matrix_free.n_active_entries_per_cell_batch(order[position]); ++v)
     {
       matrix_free.get_cell_iterator(order[position], v)->get_dof_indices(dof_indices);
-      for(const auto & [start, n] : entities)
-      {
-        const types::global_dof_index first = entity_first(start, n);
-        if(!owned.is_element(first) || constraints.is_constrained(first))
-          continue;
-        const unsigned int local = owned.index_within_set(first);
-        if(last_writer[local] != position || new_numbers[local] != numbers::invalid_dof_index)
-          continue;
-        if(is_imported[local])
-        {
-          imported_entities.emplace_back(local, n);
-          for(unsigned int i = 0; i < n; ++i)
-            new_numbers[local + i] = numbers::invalid_dof_index - 1;
-        }
-        else
-          for(unsigned int i = 0; i < n; ++i)
-            new_numbers[local + i] = counter++;
-      }
+      for(const types::global_dof_index index : dof_indices)
+        for_each_target(index, [&](const unsigned int entity) {
+          if(last_writer[entity] != position || new_numbers[entity] != numbers::invalid_dof_index)
+            return;
+          if(is_imported[entity])
+          {
+            imported_entities.push_back(entity);
+            for(unsigned int i = 0; i < entity_size[entity]; ++i)
+              new_numbers[entity + i] = numbers::invalid_dof_index - 1;
+          }
+          else
+            for(unsigned int i = 0; i < entity_size[entity]; ++i)
+              new_numbers[entity + i] = counter++;
+        });
     }
-  for(const auto & [local, n] : imported_entities)
-    for(unsigned int i = 0; i < n; ++i)
-      new_numbers[local + i] = counter++;
+  for(const unsigned int entity : imported_entities)
+    for(unsigned int i = 0; i < entity_size[entity]; ++i)
+      new_numbers[entity + i] = counter++;
   for(types::global_dof_index & number : new_numbers)
     if(number == numbers::invalid_dof_index)
       number = counter++;
@@ -6477,7 +6499,8 @@ private:
 
   Extruded::MappingInfo<dim, Number> mapping_info;
 
-  mutable std::array<double, 15> timings;
+  // zero also for an operator without reinit(), whose destructor reads them
+  mutable std::array<double, 15> timings = {};
 
   Number factor_mass;
   Number factor_laplace;

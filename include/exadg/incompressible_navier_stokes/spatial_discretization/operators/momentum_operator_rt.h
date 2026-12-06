@@ -2282,7 +2282,8 @@ private:
 
   std::shared_ptr<const Utilities::MPI::Partitioner> partitioner;
 
-  mutable std::array<double, 15> timings;
+  // zero also for an operator without reinit(), whose destructor reads them
+  mutable std::array<double, 15> timings = {};
 
   // local part of the velocity integral from the last call to
   // evaluate_convective_and_divergence_term() and the data of the vector it

@@ -446,7 +446,11 @@ public:
           const std::vector<unsigned char> & flags = matrix.get_block_residual_chunks();
           store_block_residual =
             std::any_of(flags.begin(), flags.end(), [](const unsigned char f) { return f != 0; });
-          if(store_block_residual)
+          // the vector is set up collectively (with a shared-memory window),
+          // so on all processes if one needs it, e.g., with processes
+          // without cells
+          if(dealii::Utilities::MPI::max(store_block_residual ? 1 : 0,
+                                         solution_old.get_mpi_communicator()) == 1)
             matrix.initialize_dof_vector(global_residual);
         }
         else
