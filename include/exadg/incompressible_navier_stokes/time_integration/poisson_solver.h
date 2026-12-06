@@ -2555,6 +2555,8 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
     timings.clear();
     timings.resize(max_level + 2);
     count_times = 0;
+    skew_times.clear();
+    skew_events.clear();
 
     // record the size of each level for the statistics printed with the
     // timings, the last entry is the DG level
@@ -2588,6 +2590,12 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
       for(const auto & array : timings)
         for(const auto time : array)
           local_times.push_back(time);
+      // the average time in the barrier of mg_barrier_level, i.e., the mean
+      // time the processes wait for the slowest one
+      barrier_average.assign(timings.size(), 0.);
+      for(unsigned int i = 0; i < timings.size(); ++i)
+        barrier_average[i] = Utilities::MPI::sum(timings[i][5], MPI_COMM_WORLD) /
+                             Utilities::MPI::n_mpi_processes(MPI_COMM_WORLD);
       std::vector<double> max_times(local_times.size());
       const int           ierr = MPI_Allreduce(local_times.data(),
                                      max_times.data(),
@@ -2611,27 +2619,96 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
       std::size_t cells_width = 6;
       for(const auto & description : level_descriptions)
         cells_width = std::max(cells_width, description.cells.size() + 2);
+      const bool with_barrier = settings.mg_barrier_level >= 0;
       std::cout << "lvl  deg  dofs        " << std::left << std::setw(cells_width) << "cells"
-                << "smooth      resid_restrict  prolongate   [share]" << std::endl;
+                << "pre_smooth  post_smooth resid_restrict  prolongate   "
+                << (with_barrier ? "barrier avg/max          " : "") << "[share]" << std::endl;
       for(unsigned int i = 0; i < timings.size(); ++i)
       {
         const LevelDescription & description = level_descriptions[i];
+        double                   level_time  = 0;
+        for(const auto time : timings[i])
+          level_time += time;
         std::cout << std::left << std::setw(5) << i << std::setw(5)
                   << (std::to_string(description.degree) + (i + 1 < timings.size() ? "" : "DG"))
                   << std::setw(12) << description.n_dofs << std::setw(cells_width)
                   << description.cells << std::scientific << std::setw(12) << std::setprecision(3)
-                  << timings[i][1] << std::setw(16) << timings[i][0] << std::setw(13)
-                  << timings[i][3] << std::defaultfloat
-                  << (timings[i][0] + timings[i][1] + timings[i][2] + timings[i][3]) / all_time *
-                       100
-                  << "%" << std::endl;
+                  << timings[i][1] << std::setw(12) << timings[i][4] << std::setw(16)
+                  << timings[i][0] << std::setw(13) << timings[i][3];
+        if(with_barrier)
+          std::cout << std::setw(10) << barrier_average[i] << " / " << std::setw(12)
+                    << timings[i][5];
+        std::cout << std::defaultfloat << level_time / all_time * 100 << "%" << std::endl;
       }
-      std::cout << std::endl;
+      std::cout << "(pre_smooth on level 0: coarse solver; times are the maxima over the "
+                   "processes of each entry)"
+                << std::endl
+                << std::endl;
     }
+    print_skew();
+
     // phases of the FE level operators, finest level first (collective)
     if(not this->is_test)
       for(unsigned int level = mg_matrices.max_level() + 1; level-- > mg_matrices.min_level();)
         mg_matrices[level].print_timings("on level " + std::to_string(level));
+  }
+
+  // Print the arrival times of the phases on the cycles sampled with
+  // SolverSettingsExtruded::mg_skew_interval, averaged over the samples:
+  // the mean over the processes relative to the barrier at the start of the
+  // cycle, the mean lateness (mean minus earliest process), and the spread
+  // (latest minus earliest process). Growing spread along the cycle shows
+  // where imbalance arises or is passed on. Collective.
+  void
+  print_skew() const
+  {
+    if(this->is_test || settings.mg_skew_interval == 0)
+      return;
+    const MPI_Comm     comm      = MPI_COMM_WORLD;
+    const unsigned int n_events  = skew_events.size();
+    const unsigned int n_samples = Utilities::MPI::min(skew_times.size(), comm);
+    if(n_samples == 0 || n_events == 0)
+      return;
+    std::vector<double> local(n_samples * n_events), min_t(local.size()), max_t(local.size()),
+      sum_t(local.size());
+    for(unsigned int s = 0; s < n_samples; ++s)
+    {
+      AssertDimension(skew_times[s].size(), n_events);
+      for(unsigned int e = 0; e < n_events; ++e)
+        local[s * n_events + e] = skew_times[s][e];
+    }
+    int ierr = MPI_Allreduce(local.data(), min_t.data(), local.size(), MPI_DOUBLE, MPI_MIN, comm);
+    AssertThrowMPI(ierr);
+    ierr = MPI_Allreduce(local.data(), max_t.data(), local.size(), MPI_DOUBLE, MPI_MAX, comm);
+    AssertThrowMPI(ierr);
+    ierr = MPI_Allreduce(local.data(), sum_t.data(), local.size(), MPI_DOUBLE, MPI_SUM, comm);
+    AssertThrowMPI(ierr);
+    if(Utilities::MPI::this_mpi_process(comm) != 0)
+      return;
+    const double n_procs = Utilities::MPI::n_mpi_processes(comm);
+    std::cout << "Arrival times of the multigrid phases on " << n_samples
+              << " sampled cycles (every " << settings.mg_skew_interval
+              << "th), microseconds after a barrier at the cycle start, averaged over the samples:"
+              << std::endl
+              << "lvl  phase                            mean over procs   lateness   spread"
+              << std::endl;
+    for(unsigned int e = 0; e < n_events; ++e)
+    {
+      double mean = 0, lateness = 0, spread = 0;
+      for(unsigned int s = 0; s < n_samples; ++s)
+      {
+        const unsigned int i = s * n_events + e;
+        mean += sum_t[i] / n_procs;
+        lateness += sum_t[i] / n_procs - min_t[i];
+        spread += max_t[i] - min_t[i];
+      }
+      std::cout << std::left << std::setw(5) << skew_events[e].first << std::setw(33)
+                << skew_events[e].second << std::right << std::fixed << std::setprecision(1)
+                << std::setw(15) << mean / n_samples * 1e6 << std::setw(11)
+                << lateness / n_samples * 1e6 << std::setw(9) << spread / n_samples * 1e6
+                << std::defaultfloat << std::left << std::endl;
+    }
+    std::cout << std::endl;
   }
 
   static dealii::MGLevelObject<std::unique_ptr<dealii::FE_Q<dim>>>
@@ -2881,12 +2958,35 @@ private:
   {
     ensure_cycle_setup();
     ++count_times;
-    Timer time;
+
+    // arrival times of the phases on sampled cycles, see
+    // SolverSettingsExtruded::mg_skew_interval: after a barrier at the start
+    // of the cycle, the time after each phase relative to the barrier
+    const bool sample_skew =
+      settings.mg_skew_interval > 0 && count_times % settings.mg_skew_interval == 0;
+    double skew_start = 0;
+    if(sample_skew)
+    {
+      const int ierr = MPI_Barrier(solution.get_mpi_communicator());
+      AssertThrowMPI(ierr);
+      skew_start = MPI_Wtime();
+      skew_times.emplace_back();
+    }
+    const auto mark = [&](const unsigned int level, const char * phase) {
+      if(!sample_skew)
+        return;
+      skew_times.back().push_back(MPI_Wtime() - skew_start);
+      if(skew_times.size() == 1)
+        skew_events.push_back(std::make_pair(level, std::string(phase)));
+    };
+    const unsigned int dg_index = max_level + 1;
+    Timer              time;
     if(zero_out_solution)
       mg_smoother_dg.vmult(solution, src_rhs);
     else
       mg_smoother_dg.step(solution, src_rhs);
     timings.back()[1] += time.wall_time();
+    mark(dg_index, "pre-smoothing");
     time.restart();
 
     get_dg_matrix_for_transfer().vmult_residual_and_restrict_to_fe(src_rhs,
@@ -2894,12 +2994,14 @@ private:
                                                                    mg_matrices[max_level],
                                                                    rhs[max_level]);
     timings.back()[0] += time.wall_time();
+    mark(dg_index, "residual + restriction");
     time.restart();
 
     for(unsigned int level = max_level; level > min_level; --level)
     {
       mg_smoother[level].vmult(solution_update[level], rhs[level]);
       timings[level][1] += time.wall_time();
+      mark(level, "pre-smoothing");
       time.restart();
 
       if(residual_restriction[level - 1] != nullptr)
@@ -2909,6 +3011,7 @@ private:
                                                            rhs[level],
                                                            solution_update[level]);
         timings[level][0] += time.wall_time();
+        mark(level, "residual + restriction");
         time.restart();
       }
       else
@@ -2918,6 +3021,7 @@ private:
         rhs[level - 1] = 0;
         mg_transfers[level - 1]->restrict_and_add(rhs[level - 1], temp_vector[level]);
         timings[level][0] += time.wall_time();
+        mark(level, "residual + restriction");
         time.restart();
       }
     }
@@ -2931,24 +3035,41 @@ private:
                    mg_matrices[min_level].get_constrained_dofs(),
                    solution_update[min_level]);
     timings[min_level][1] += time.wall_time();
+    mark(min_level, "coarse solver");
     time.restart();
+
+    // optional barrier before the post-smoothing of one level, see
+    // SolverSettingsExtruded::mg_barrier_level
+    const auto barrier_before_post_smoothing = [&](const unsigned int index, const MPI_Comm comm) {
+      if(settings.mg_barrier_level != static_cast<int>(index))
+        return;
+      const int ierr = MPI_Barrier(comm);
+      AssertThrowMPI(ierr);
+      timings[index][5] += time.wall_time();
+      time.restart();
+    };
 
     for(unsigned int level = min_level; level < max_level; ++level)
     {
       mg_transfers[level]->prolongate_and_add(solution_update[level + 1], solution_update[level]);
       timings[level + 1][3] += time.wall_time();
+      mark(level + 1, "prolongation");
       time.restart();
 
+      barrier_before_post_smoothing(level + 1, solution_update[level + 1].get_mpi_communicator());
       mg_smoother[level + 1].step(solution_update[level + 1], rhs[level + 1]);
-      timings[level + 1][1] += time.wall_time();
+      timings[level + 1][4] += time.wall_time();
+      mark(level + 1, "post-smoothing");
       time.restart();
     }
     if(fused_dg_prolongation)
     {
       // prolongation within the first matrix-vector product of the DG
-      // smoother, accounted as smoothing
+      // smoother, accounted as post-smoothing
+      barrier_before_post_smoothing(timings.size() - 1, solution.get_mpi_communicator());
       step_dg_smoother_with_prolongation(solution, src_rhs, solution_update[max_level]);
-      timings.back()[1] += time.wall_time();
+      timings.back()[4] += time.wall_time();
+      mark(dg_index, "prolongation + post-smoothing");
     }
     else
     {
@@ -2956,10 +3077,13 @@ private:
                                                       solution_update[max_level],
                                                       mg_matrices[max_level]);
       timings.back()[3] += time.wall_time();
+      mark(dg_index, "prolongation");
       time.restart();
 
+      barrier_before_post_smoothing(timings.size() - 1, solution.get_mpi_communicator());
       mg_smoother_dg.step(solution, src_rhs);
-      timings.back()[1] += time.wall_time();
+      timings.back()[4] += time.wall_time();
+      mark(dg_index, "post-smoothing");
     }
   }
 
@@ -3168,7 +3292,16 @@ private:
   // per level the time for residual and restriction [0], smoothing [1],
   // other operations such as vector copies on the DG level, only contained
   // in the total and the share [2], and prolongation [3]
-  mutable std::vector<std::array<double, 4>> timings;
+  // accumulated wall times per level (the DG level last): [0] residual and
+  // restriction, [1] pre-smoothing (on the coarsest level the coarse
+  // solver), [2] copies of the outer vectors, [3] prolongation, [4]
+  // post-smoothing, [5] the barrier of SolverSettingsExtruded::mg_barrier_level
+  mutable std::vector<std::array<double, 6>> timings;
+  std::vector<double>                        barrier_average;
+  // arrival times per sampled cycle and phase, and the phases (level and
+  // name), see SolverSettingsExtruded::mg_skew_interval
+  mutable std::vector<std::vector<double>>                  skew_times;
+  mutable std::vector<std::pair<unsigned int, std::string>> skew_events;
 
   // polynomial degree, number of DoFs, and number of active cells per
   // refinement level of the triangulation for each multigrid level

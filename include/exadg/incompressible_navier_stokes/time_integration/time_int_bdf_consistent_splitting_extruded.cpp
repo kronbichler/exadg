@@ -230,7 +230,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::TimeIntBDFConsistentSplittin
   extrap_diag_interval                    = settings.extrapolation_diagnostic_interval;
   extrap_diag_window                      = std::max(1u, settings.extrapolation_diagnostic_window);
   extrap_diag_dump_interval               = settings.extrapolation_diagnostic_dump_interval;
-  mg_cycle_diagnostic_interval                  = settings.mg_cycle_diagnostic_interval;
+  mg_cycle_diag_interval                  = settings.mg_cycle_diagnostic_interval;
   fused_momentum_rhs                      = settings.fused_momentum_rhs;
   momentum_rhs_norm_interval              = std::max(1u, settings.momentum_rhs_norm_interval);
   check_fused_momentum_rhs                = settings.check_fused_momentum_rhs;
@@ -869,7 +869,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::pressure_step()
   if(!pressure_residual_history.empty() && extrapolate_accuracy.second > 0.)
     stat_pressure_initial_vs_fit.add_sample(pressure_residual_history[0] /
                                             extrapolate_accuracy.second);
-  if(mg_cycle_diagnostic_interval > 0 && this->get_time_step_number() % mg_cycle_diagnostic_interval == 0)
+  if(mg_cycle_diag_interval > 0 && this->get_time_step_number() % mg_cycle_diag_interval == 0)
     mg_cycle_diagnostic(target_residual);
   if(n_iter.second > extrapolate_accuracy.first * this->param.solver_data_pressure_poisson.rel_tol)
   {

@@ -81,6 +81,19 @@ struct SolverSettingsExtruded
   // single levels, partial second cycles), 0 to disable
   unsigned int mg_cycle_diagnostic_interval = 0;
 
+  // level of the pressure multigrid (counted as in the printed timings,
+  // the DG level last) with an MPI_Barrier right before its post-smoothing,
+  // to separate the imbalance arriving from the coarser levels and the
+  // prolongation from the cost of the smoothing; the time in the barrier is
+  // recorded separately. -1 to disable
+  int mg_barrier_level = -1;
+
+  // interval of pressure multigrid cycles between samples of the arrival
+  // times of the phases on all levels (after a barrier at the start of the
+  // sampled cycle), printed with the multigrid timings as mean, lateness
+  // and spread over the processes, 0 to disable
+  unsigned int mg_skew_interval = 0;
+
   // time steps between per-cell dumps of the extrapolation diagnostic
   // together with the local Courant measures (files courant_<step>_<rank>.txt
   // in the working directory), 0 to disable; only effective at steps where
@@ -247,6 +260,14 @@ struct SolverSettingsExtruded
                         mg_cycle_diagnostic_interval,
                         "Time steps between comparisons of multigrid cycle variants of the "
                         "pressure step, 0 = off");
+      prm.add_parameter("MGBarrierLevel",
+                        mg_barrier_level,
+                        "Pressure multigrid level with an MPI_Barrier before its "
+                        "post-smoothing (timed separately), -1 = off");
+      prm.add_parameter("MGSkewInterval",
+                        mg_skew_interval,
+                        "Pressure multigrid cycles between samples of the arrival times of "
+                        "the phases on all levels, 0 = off");
       prm.add_parameter("ExtrapolationDiagnosticWindow",
                         extrapolation_diagnostic_window,
                         "Diagnostic samples per printed histogram of the extrapolation accuracy",
@@ -388,6 +409,8 @@ struct SolverSettingsExtruded
     line("Momentum rhs norm interval:", str(momentum_rhs_norm_interval));
     line("Initial guess diagnostic interval:", str(initial_guess_diagnostic_interval));
     line("MG cycle diagnostic interval:", str(mg_cycle_diagnostic_interval));
+    line("MG barrier level (post-smoothing):", str(mg_barrier_level));
+    line("MG skew sample interval:", str(mg_skew_interval));
     line("Extrapolation diagnostic interval/window:",
          str(extrapolation_diagnostic_interval) + " / " + str(extrapolation_diagnostic_window) +
            " / dump " + str(extrapolation_diagnostic_dump_interval));

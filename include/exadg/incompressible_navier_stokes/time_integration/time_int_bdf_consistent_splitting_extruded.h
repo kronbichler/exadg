@@ -493,7 +493,7 @@ private:
     unsigned int n_reached = 0;
     double       time      = 0.;
   };
-  unsigned int                 mg_cycle_diagnostic_interval = 0;
+  unsigned int                 mg_cycle_diag_interval = 0;
   unsigned int                 mg_cycle_n_samples     = 0;
   unsigned int                 mg_cycle_n_v_missed    = 0;
   double                       mg_cycle_v_check       = 0.;
