@@ -76,6 +76,11 @@ struct SolverSettingsExtruded
   // printed
   unsigned int extrapolation_diagnostic_window = 100;
 
+  // interval of time steps between comparisons of variants of the multigrid
+  // cycle of the pressure step on the initial residual (W-cycle steps on
+  // single levels, partial second cycles), 0 to disable
+  unsigned int mg_cycle_diagnostic_interval = 0;
+
   // time steps between per-cell dumps of the extrapolation diagnostic
   // together with the local Courant measures (files courant_<step>_<rank>.txt
   // in the working directory), 0 to disable; only effective at steps where
@@ -238,6 +243,10 @@ struct SolverSettingsExtruded
                         extrapolation_diagnostic_interval,
                         "Time steps between diagnostics of the extrapolation accuracy of "
                         "velocity and pressure, 0 = off");
+      prm.add_parameter("MGCycleDiagnosticInterval",
+                        mg_cycle_diagnostic_interval,
+                        "Time steps between comparisons of multigrid cycle variants of the "
+                        "pressure step, 0 = off");
       prm.add_parameter("ExtrapolationDiagnosticWindow",
                         extrapolation_diagnostic_window,
                         "Diagnostic samples per printed histogram of the extrapolation accuracy",
@@ -378,6 +387,7 @@ struct SolverSettingsExtruded
     line("Check fused momentum rhs:", str(check_fused_momentum_rhs));
     line("Momentum rhs norm interval:", str(momentum_rhs_norm_interval));
     line("Initial guess diagnostic interval:", str(initial_guess_diagnostic_interval));
+    line("MG cycle diagnostic interval:", str(mg_cycle_diagnostic_interval));
     line("Extrapolation diagnostic interval/window:",
          str(extrapolation_diagnostic_interval) + " / " + str(extrapolation_diagnostic_window) +
            " / dump " + str(extrapolation_diagnostic_dump_interval));

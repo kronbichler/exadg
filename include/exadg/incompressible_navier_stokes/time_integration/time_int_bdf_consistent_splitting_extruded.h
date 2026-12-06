@@ -470,6 +470,36 @@ private:
   unsigned int                            extrap_diag_first_step    = 0;
   std::vector<std::vector<unsigned long>> extrap_diag_histograms;
   std::vector<VectorType>                 extrap_diag_vectors;
+
+  // Comparison of variants of the multigrid cycle of the pressure step on
+  // the initial residual of the step, see mg_cycle_diagnostic(): run every
+  // 'mg_cycle_diag_interval' time steps (0 = disabled, SolverSettingsExtruded
+  // ::mg_cycle_diagnostic_interval), printed by print_mg_cycle_diagnostic()
+  void
+  mg_cycle_diagnostic(double const target_residual);
+  void
+  print_mg_cycle_diagnostic() const;
+
+  struct MGCycleRecord
+  {
+    std::string name;
+    // reduction with the step length of CG and with the minimal residual
+    // step of GMRES
+    double       sum_log_reduction    = 0.;
+    double       sum_log_reduction_mr = 0.;
+    unsigned int n_samples            = 0;
+    // samples reaching the target; for the second cycles only counted for
+    // the samples where the first V-cycle misses the target
+    unsigned int n_reached = 0;
+    double       time      = 0.;
+  };
+  unsigned int                 mg_cycle_diagnostic_interval = 0;
+  unsigned int                 mg_cycle_n_samples     = 0;
+  unsigned int                 mg_cycle_n_v_missed    = 0;
+  double                       mg_cycle_v_check       = 0.;
+  std::vector<MGCycleRecord>   mg_cycle_first;
+  std::vector<MGCycleRecord>   mg_cycle_second;
+  std::vector<VectorTypeFloat> mg_cycle_vectors;
 };
 
 } // namespace IncNS

@@ -2674,7 +2674,151 @@ dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
     return dg_matrix;
   }
 
+  unsigned int
+  get_min_level() const
+  {
+    return min_level;
+  }
+
+  unsigned int
+  get_max_level() const
+  {
+    return max_level;
+  }
+
+  // Variant of the multigrid cycle, for the comparison of cycles in the
+  // diagnostic of SolverSettingsExtruded::mg_cycle_diagnostic_interval
+  struct CycleVariant
+  {
+    // FE level that visits the coarser levels twice (a W-cycle step on this
+    // level only), numbers::invalid_unsigned_int for none
+    unsigned int double_visit_level = numbers::invalid_unsigned_int;
+
+    // FE level the cycle starts on, numbers::invalid_unsigned_int for the
+    // full cycle from the DG level; on the levels above, the residual is
+    // only restricted and the correction only prolongated, followed by the
+    // post-smoothing on these levels and the DG level if
+    // 'post_smoothing_above'
+    unsigned int start_level = numbers::invalid_unsigned_int;
+
+    bool post_smoothing_above = false;
+  };
+
+  // Apply a variant of the cycle with zero initial guess, as vmult(); the
+  // default variant gives the same result as vmult(). The time is not
+  // included in the multigrid timings.
+  void
+  vmult_variant(VectorType & dst, const VectorType & src, const CycleVariant & variant) const
+  {
+    ensure_cycle_setup();
+    const bool         full  = variant.start_level == numbers::invalid_unsigned_int;
+    const unsigned int start = full ? max_level : variant.start_level;
+    AssertIndexRange(start, max_level + 1);
+    AssertThrow(start >= min_level, ExcInternalError());
+    std::vector<unsigned int> visits(max_level + 1, 1);
+    if(variant.double_visit_level != numbers::invalid_unsigned_int)
+    {
+      AssertThrow(variant.double_visit_level > min_level && variant.double_visit_level <= max_level,
+                  ExcMessage("The level with two visits must be an FE level above the coarsest"));
+      visits[variant.double_visit_level] = 2;
+    }
+
+    if(full)
+    {
+      mg_smoother_dg.vmult(dst, src);
+      get_dg_matrix_for_transfer().vmult_residual_and_restrict_to_fe(src,
+                                                                     dst,
+                                                                     mg_matrices[max_level],
+                                                                     rhs[max_level]);
+    }
+    else
+    {
+      dst = 0;
+      get_dg_matrix_for_transfer().restrict_to_fe(src, mg_matrices[max_level], rhs[max_level]);
+    }
+    // levels above the start level: restriction only
+    for(unsigned int level = max_level; level > start; --level)
+    {
+      rhs[level - 1] = 0;
+      mg_transfers[level - 1]->restrict_and_add(rhs[level - 1], rhs[level]);
+    }
+
+    fe_cycle(start, visits);
+
+    const bool post_smoothing = full || variant.post_smoothing_above;
+    for(unsigned int level = start; level < max_level; ++level)
+    {
+      solution_update[level + 1] = 0;
+      mg_transfers[level]->prolongate_and_add(solution_update[level + 1], solution_update[level]);
+      if(post_smoothing)
+        mg_smoother[level + 1].step(solution_update[level + 1], rhs[level + 1]);
+    }
+    if(post_smoothing && fused_dg_prolongation)
+      step_dg_smoother_with_prolongation(dst, src, solution_update[max_level]);
+    else
+    {
+      get_dg_matrix_for_transfer().prolongate_and_add(dst,
+                                                      solution_update[max_level],
+                                                      mg_matrices[max_level]);
+      if(post_smoothing)
+        mg_smoother_dg.step(dst, src);
+    }
+  }
+
 private:
+  // set up the data structures of the cycle at the first use
+  void
+  ensure_cycle_setup() const
+  {
+    if(residual_restriction.empty())
+    {
+      setup_residual_restriction();
+      setup_fused_dg_prolongation();
+      if(settings.benchmark_dg_prolongation > 0)
+        benchmark_dg_prolongation();
+    }
+  }
+
+  // Cycle on the FE levels from 'level' down with zero initial guess for
+  // the right-hand side rhs[level] into solution_update[level], visiting
+  // the next coarser level visits[level] times between the pre- and the
+  // post-smoothing, as in do_vcycle() with a single visit
+  void
+  fe_cycle(const unsigned int level, const std::vector<unsigned int> & visits) const
+  {
+    if(level == min_level)
+    {
+      make_zero_mean(factor_for_zero_mean_with_constraints_l0,
+                     mg_matrices[min_level].get_constrained_dofs(),
+                     rhs[min_level]);
+      mg_smoother[min_level].vmult(solution_update[min_level], rhs[min_level]);
+      make_zero_mean(factor_for_zero_mean_with_constraints_l0,
+                     mg_matrices[min_level].get_constrained_dofs(),
+                     solution_update[min_level]);
+      return;
+    }
+
+    mg_smoother[level].vmult(solution_update[level], rhs[level]);
+    for(unsigned int visit = 0; visit < visits[level]; ++visit)
+    {
+      if(residual_restriction[level - 1] != nullptr)
+        residual_restriction[level - 1]->restrict_residual(rhs[level - 1],
+                                                           rhs[level],
+                                                           solution_update[level]);
+      else
+      {
+        mg_matrices[level].vmult(temp_vector[level], solution_update[level]);
+        temp_vector[level].sadd(-1.0, 1.0, rhs[level]);
+        rhs[level - 1] = 0;
+        mg_transfers[level - 1]->restrict_and_add(rhs[level - 1], temp_vector[level]);
+      }
+      fe_cycle(level - 1, visits);
+      mg_transfers[level - 1]->prolongate_and_add(solution_update[level],
+                                                  solution_update[level - 1]);
+    }
+    mg_smoother[level].step(solution_update[level], rhs[level]);
+  }
+
   // Find the transfers that can compute the residual within the restriction,
   // unless disabled by SolverSettingsExtruded::fused_residual_restriction.
   // With 'check_fused_residual_restriction', compare to the separate
@@ -2735,13 +2879,7 @@ private:
   void
   do_vcycle(const bool zero_out_solution, const VectorType & src_rhs, VectorType & solution) const
   {
-    if(residual_restriction.empty())
-    {
-      setup_residual_restriction();
-      setup_fused_dg_prolongation();
-      if(settings.benchmark_dg_prolongation > 0)
-        benchmark_dg_prolongation();
-    }
+    ensure_cycle_setup();
     ++count_times;
     Timer time;
     if(zero_out_solution)

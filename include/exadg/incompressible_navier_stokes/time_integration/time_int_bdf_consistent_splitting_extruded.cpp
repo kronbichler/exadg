@@ -230,6 +230,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::TimeIntBDFConsistentSplittin
   extrap_diag_interval                    = settings.extrapolation_diagnostic_interval;
   extrap_diag_window                      = std::max(1u, settings.extrapolation_diagnostic_window);
   extrap_diag_dump_interval               = settings.extrapolation_diagnostic_dump_interval;
+  mg_cycle_diagnostic_interval                  = settings.mg_cycle_diagnostic_interval;
   fused_momentum_rhs                      = settings.fused_momentum_rhs;
   momentum_rhs_norm_interval              = std::max(1u, settings.momentum_rhs_norm_interval);
   check_fused_momentum_rhs                = settings.check_fused_momentum_rhs;
@@ -868,6 +869,8 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::pressure_step()
   if(!pressure_residual_history.empty() && extrapolate_accuracy.second > 0.)
     stat_pressure_initial_vs_fit.add_sample(pressure_residual_history[0] /
                                             extrapolate_accuracy.second);
+  if(mg_cycle_diagnostic_interval > 0 && this->get_time_step_number() % mg_cycle_diagnostic_interval == 0)
+    mg_cycle_diagnostic(target_residual);
   if(n_iter.second > extrapolate_accuracy.first * this->param.solver_data_pressure_poisson.rel_tol)
   {
     dealii::SolverControl        control(this->param.solver_data_pressure_poisson.max_iter,
@@ -2481,6 +2484,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::print_iterations() const
     25,
     &this->mpi_comm);
   print_chebyshev_statistics();
+  print_mg_cycle_diagnostic();
   if(!ig_diagnostic_ratio.empty())
   {
     const unsigned int n = ig_diagnostic_history.size();
@@ -2607,6 +2611,188 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::record_momentum_solve(
     }
     chebyshev_previous_missed = false;
   }
+}
+
+
+
+template<int dim, typename Number>
+void
+TimeIntBDFConsistentSplittingExtruded<dim, Number>::mg_cycle_diagnostic(
+  double const target_residual)
+{
+  // The variants of the cycle act as preconditioners on the initial
+  // residual r0 of the pressure step, the right-hand side of the CG solver
+  // in single precision. Each correction z is scaled by the step length of
+  // CG, alpha = (r, z) / (z, A z), and the reduction ||r - alpha A z|| / ||r||
+  // is recorded. First cycles: the V-cycle and W-cycle steps on single FE
+  // levels on r0. Second cycles: on the residual r1 after the V-cycle, the
+  // V-cycle and partial cycles starting on a coarser FE level, with the
+  // DG level and the FE levels above the start level only restricting and
+  // prolongating, optionally with post-smoothing on these levels. The
+  // second step of CG would also make the correction conjugate to the
+  // first one, which is not included here.
+  using Preconditioner         = LaplaceOperator::PoissonPreconditionerMG<dim, float>;
+  using Variant                = typename Preconditioner::CycleVariant;
+  auto const &       mg        = *poisson_preconditioner;
+  auto const &       dg_matrix = mg.get_dg_matrix();
+  unsigned int const max_level = mg.get_max_level();
+  unsigned int const min_level = mg.get_min_level();
+  MPI_Comm const     comm      = this->mpi_comm;
+
+  // variants: first cycles W-cycle steps on the 4 finest FE levels, second
+  // cycles partial cycles from the 3 finest FE levels
+  std::vector<std::pair<std::string, Variant>> first, second;
+  first.emplace_back("V-cycle", Variant());
+  {
+    Variant variant;
+    variant.start_level          = max_level;
+    variant.post_smoothing_above = true;
+    first.emplace_back("V-cycle without DG pre-smoothing", variant);
+  }
+  for(unsigned int level = max_level; level > min_level && level + 4 > max_level; --level)
+  {
+    Variant variant;
+    variant.double_visit_level = level;
+    first.emplace_back("W step on level " + std::to_string(level), variant);
+  }
+  second.emplace_back("V-cycle", Variant());
+  for(unsigned int level = max_level; level >= min_level && level + 3 > max_level; --level)
+    for(bool const post : {false, true})
+    {
+      Variant variant;
+      variant.start_level          = level;
+      variant.post_smoothing_above = post;
+      second.emplace_back("from level " + std::to_string(level) +
+                            (post ? ", post-smoothing above" : ", no smoothing above"),
+                          variant);
+      if(level == 0)
+        break;
+    }
+  if(mg_cycle_first.empty())
+  {
+    for(auto const & [name, variant] : first)
+      mg_cycle_first.push_back(MGCycleRecord{name});
+    for(auto const & [name, variant] : second)
+      mg_cycle_second.push_back(MGCycleRecord{name});
+    mg_cycle_vectors.resize(5);
+    for(VectorTypeFloat & vector : mg_cycle_vectors)
+      dg_matrix.initialize_dof_vector(vector);
+  }
+  VectorTypeFloat const & r0 = pressure_residual_cg;
+  VectorTypeFloat &       z  = mg_cycle_vectors[0];
+  VectorTypeFloat &       az = mg_cycle_vectors[1];
+  VectorTypeFloat &       r1 = mg_cycle_vectors[2];
+  VectorTypeFloat &       r  = mg_cycle_vectors[3];
+
+  // apply a variant to 'rhs', return the norm of the residual after the
+  // scaled correction in 'result' and the time (maximum over the processes)
+  auto const apply =
+    [&](Variant const & variant, VectorTypeFloat const & rhs, VectorTypeFloat & result) {
+      int ierr = MPI_Barrier(comm);
+      AssertThrowMPI(ierr);
+      dealii::Timer timer;
+      mg.vmult_variant(z, rhs, variant);
+      double const time = dealii::Utilities::MPI::max(timer.wall_time(), comm);
+      dg_matrix.vmult(az, z);
+      double const alpha = double(rhs * z) / double(z * az);
+      // minimal residual step as in GMRES: |r|^2 - (r, Az)^2 / |Az|^2
+      double const rhs_az = rhs * az;
+      double const norm_mr =
+        std::sqrt(std::max(0., double(rhs.norm_sqr()) - rhs_az * rhs_az / double(az.norm_sqr())));
+      result = rhs;
+      result.add(-alpha, az);
+      return std::make_tuple(double(result.l2_norm()), time, norm_mr);
+    };
+
+  double const r0_norm = r0.l2_norm();
+  if(r0_norm == 0.)
+    return;
+
+  // check against the V-cycle of the solver on the first sample
+  if(mg_cycle_n_samples == 0)
+  {
+    mg.vmult(z, r0);
+    VectorTypeFloat & reference = mg_cycle_vectors[4];
+    reference                   = z;
+    mg.vmult_variant(z, r0, Variant());
+    z.add(-1., reference);
+    mg_cycle_v_check = z.l2_norm() / reference.l2_norm();
+  }
+
+  std::ostringstream line;
+  line << std::setprecision(3) << "MG cycles at step " << this->get_time_step_number()
+       << ": |r0| / target " << r0_norm / target_residual << ", reduction of first cycles";
+  double v_norm = 0.;
+  for(unsigned int i = 0; i < first.size(); ++i)
+  {
+    auto const [norm, time, norm_mr] = apply(first[i].second, r0, i == 0 ? r1 : r);
+    if(i == 0)
+      v_norm = norm;
+    MGCycleRecord & record = mg_cycle_first[i];
+    record.sum_log_reduction += std::log(r0_norm / norm);
+    record.sum_log_reduction_mr += std::log(r0_norm / norm_mr);
+    ++record.n_samples;
+    record.n_reached += std::min(norm, norm_mr) <= target_residual;
+    record.time += time;
+    line << " " << r0_norm / norm;
+  }
+  bool const v_missed = v_norm > target_residual;
+  mg_cycle_n_v_missed += v_missed;
+  line << "; second cycles";
+  for(unsigned int i = 0; i < second.size(); ++i)
+  {
+    auto const [norm, time, norm_mr] = apply(second[i].second, r1, r);
+    MGCycleRecord & record           = mg_cycle_second[i];
+    record.sum_log_reduction += std::log(v_norm / norm);
+    record.sum_log_reduction_mr += std::log(v_norm / norm_mr);
+    ++record.n_samples;
+    record.n_reached += v_missed && std::min(norm, norm_mr) <= target_residual;
+    record.time += time;
+    line << " " << v_norm / norm;
+  }
+  ++mg_cycle_n_samples;
+  if(this->print_solver_info() and not(this->is_test))
+    this->pcout << line.str() << std::endl;
+}
+
+
+
+template<int dim, typename Number>
+void
+TimeIntBDFConsistentSplittingExtruded<dim, Number>::print_mg_cycle_diagnostic() const
+{
+  if(mg_cycle_n_samples == 0)
+    return;
+  // geometric mean of the reduction, share of the samples reaching the
+  // target, and time relative to the V-cycle of the same group
+  auto const print = [&](std::vector<MGCycleRecord> const & records, unsigned int const n_reach) {
+    for(MGCycleRecord const & record : records)
+      this->pcout << "    " << std::left << std::setw(42) << record.name << std::right << std::fixed
+                  << std::setprecision(2) << std::setw(10)
+                  << std::exp(record.sum_log_reduction / std::max(1u, record.n_samples))
+                  << std::setw(10)
+                  << std::exp(record.sum_log_reduction_mr / std::max(1u, record.n_samples))
+                  << std::setprecision(1) << std::setw(13)
+                  << (n_reach > 0 ? 100. * record.n_reached / n_reach : 0.) << "%"
+                  << std::setprecision(3) << std::setw(10) << record.time / records[0].time
+                  << std::defaultfloat << std::endl;
+  };
+  this->pcout << std::endl
+              << "  Multigrid cycle variants of the pressure step in " << mg_cycle_n_samples
+              << " samples (variant code vs. V-cycle of the solver: relative difference "
+              << std::setprecision(2) << mg_cycle_v_check << "):" << std::endl
+              << "    first cycle on the initial residual       CG step   MR step   reach target"
+              << "   time / V" << std::endl;
+  print(mg_cycle_first, mg_cycle_n_samples);
+  this->pcout << "    second cycle after the V-cycle, which misses the target in "
+              << mg_cycle_n_v_missed << " samples:" << std::endl
+              << "                                              CG step   MR step   reach target"
+              << "   time / V" << std::endl
+              << "                                                                (of misses)"
+              << std::endl;
+  print(mg_cycle_second, mg_cycle_n_v_missed);
+  this->pcout << "    (times of the partial cycles include a matrix-vector product on the DG"
+              << " level for the restriction of the residual)" << std::endl;
 }
 
 

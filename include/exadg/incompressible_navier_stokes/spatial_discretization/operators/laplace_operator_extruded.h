@@ -2404,9 +2404,11 @@ public:
     block_batch_end.clear();
     block_batch_fe_indices.clear();
     block_batch_scratch_indices.clear();
-    block_batch_unconstrained.clear();
-    block_batch_data_offset.clear();
-    block_batch_data.clear();
+    block_batch_shape.clear();
+    block_batch_geometry.clear();
+    block_batch_entity_index.clear();
+    block_batch_entities.clear();
+    block_shape_data.clear();
     block_batch_mask.clear();
     block_batch_index.clear();
     block_batch_order.clear();
@@ -2485,15 +2487,68 @@ public:
       std::array<unsigned int, dim> start, end;
       std::vector<unsigned int>     owned_entities;
       std::vector<unsigned int>     unknowns;
-      std::vector<double>           data;
+      std::array<double, dim>       h;
     };
-    // blocks per signature, key[0] = 1 for the interface blocks
-    std::map<std::array<unsigned int, 2 * dim + 1>, std::vector<BlockInfo>> blocks;
-    std::vector<unsigned char>                                              covered(n_owned, 0);
-    bool                                                                    supported = true;
-    std::vector<double> mass, laplace, eigenvalues, eigenvectors;
-    const auto          entity_class = [&](const unsigned int i) {
+    // blocks per signature: key[0] = 1 for the interface blocks, then the
+    // 1D shape per direction (which implies the owned range)
+    std::map<std::array<unsigned int, dim + 1>, std::vector<BlockInfo>> blocks;
+    std::vector<unsigned char>                                          covered(n_owned, 0);
+    bool                                                                supported = true;
+    const auto entity_class = [&](const unsigned int i) {
       return i == 0 ? 0u : (i == degree ? 2u : 1u);
+    };
+
+    // 1D shapes of the surrogate for h = 1: the 1D matrices on the owned
+    // range [start, end) with the contributions of the neighbors to shared
+    // owned nodes (same level on the upper face, finer on an owned face with
+    // hanging nodes on the neighbor's side). With extent h, the mass matrix
+    // scales with h and the stiffness matrix with 1/h, so the
+    // eigenvectors scale with 1/sqrt(h) and the eigenvalues with 1/h^2,
+    // see do_block_batch(). Stored in block_shape_data as the
+    // eigenvectors (rows by node, columns by eigenvalue index) followed by
+    // the eigenvalues; returns the offset.
+    std::map<std::array<unsigned int, 5>, unsigned int> shape_offsets;
+    const auto get_shape = [&](const BlockBox & box, const unsigned int d) {
+      const std::array<unsigned int, 5> shape_key = {
+        {box.start[d],
+         box.end[d],
+         box.upper_same_level[d] ? 1u : 0u,
+         block_hanging_correction && box.upper_finer[d] ? 1u : 0u,
+         block_hanging_correction && box.lower_finer[d] ? 1u : 0u}};
+      const auto it = shape_offsets.find(shape_key);
+      if(it != shape_offsets.end())
+        return it->second;
+      const unsigned int  n = box.end[d] - box.start[d];
+      std::vector<double> mass(n * n), laplace(n * n), eigenvalues(n), eigenvectors(n * n);
+      for(unsigned int a = 0; a < n; ++a)
+        for(unsigned int b = 0; b < n; ++b)
+        {
+          const unsigned int ia = a + box.start[d], ib = b + box.start[d];
+          mass[a * n + b]    = mass_ref[ia * nn + ib];
+          laplace[a * n + b] = stiffness_ref[ia * nn + ib];
+        }
+      if(shape_key[2])
+      {
+        mass[n * n - 1] += mass_ref[0];
+        laplace[n * n - 1] += stiffness_ref[0];
+      }
+      if(shape_key[3])
+      {
+        mass[n * n - 1] += 0.5 * mass_ref[0];
+        laplace[n * n - 1] += 2. * stiffness_ref[0];
+      }
+      if(shape_key[4])
+      {
+        mass[0] += 0.5 * mass_ref[nn * nn - 1];
+        laplace[0] += 2. * stiffness_ref[nn * nn - 1];
+      }
+      dealii::internal::TensorProductMatrixSymmetricSum::spectral_assembly<double>(
+        mass.data(), laplace.data(), n, n, eigenvalues.data(), eigenvectors.data());
+      const unsigned int offset = block_shape_data.size();
+      block_shape_data.insert(block_shape_data.end(), eigenvectors.begin(), eigenvectors.end());
+      block_shape_data.insert(block_shape_data.end(), eigenvalues.begin(), eigenvalues.end());
+      shape_offsets[shape_key] = offset;
+      return offset;
     };
 
     for(unsigned int cell = 0; cell < n_batches; ++cell)
@@ -2560,8 +2615,7 @@ public:
               }
             }
 
-        // Cartesian surrogate as in setup_block_inverse()
-        std::array<double, dim> h;
+        // extents of the Cartesian surrogate as in setup_block_inverse()
         {
           const unsigned int base = mapping_info.mapping_data_index[cell][lane];
           double             h0 = 0, h1 = 0, weight_sum = 0;
@@ -2573,58 +2627,16 @@ public:
             h1 += w * std::sqrt(jac[0][1] * jac[0][1] + jac[1][1] * jac[1][1]);
             weight_sum += w;
           }
-          h[0] = h0 / weight_sum;
-          h[1] = h1 / weight_sum;
+          block.h[0] = h0 / weight_sum;
+          block.h[1] = h1 / weight_sum;
           if constexpr(dim == 3)
-            h[2] = mapping_info.h_z_values[base / n_q_points_2d];
+            block.h[2] = mapping_info.h_z_values[base / n_q_points_2d];
         }
-        std::vector<double> values_data;
-        for(unsigned int d = 0; d < dim; ++d)
-        {
-          const unsigned int n = block.end[d] - block.start[d];
-          mass.assign(n * n, 0.);
-          laplace.assign(n * n, 0.);
-          for(unsigned int a = 0; a < n; ++a)
-            for(unsigned int b = 0; b < n; ++b)
-            {
-              const unsigned int ia = a + block.start[d], ib = b + block.start[d];
-              mass[a * n + b]    = h[d] * mass_ref[ia * nn + ib];
-              laplace[a * n + b] = factor_laplace / h[d] * stiffness_ref[ia * nn + ib];
-            }
-          // neighbor contributions to shared owned nodes as in
-          // setup_block_inverse()
-          if(box.upper_same_level[d])
-          {
-            mass[n * n - 1] += h[d] * mass_ref[0];
-            laplace[n * n - 1] += factor_laplace / h[d] * stiffness_ref[0];
-          }
-          if(block_hanging_correction && box.upper_finer[d])
-          {
-            mass[n * n - 1] += 0.5 * h[d] * mass_ref[0];
-            laplace[n * n - 1] += factor_laplace / (0.5 * h[d]) * stiffness_ref[0];
-          }
-          if(block_hanging_correction && box.lower_finer[d])
-          {
-            mass[0] += 0.5 * h[d] * mass_ref[nn * nn - 1];
-            laplace[0] += factor_laplace / (0.5 * h[d]) * stiffness_ref[nn * nn - 1];
-          }
-          eigenvalues.resize(n);
-          eigenvectors.resize(n * n);
-          dealii::internal::TensorProductMatrixSymmetricSum::spectral_assembly<double>(
-            mass.data(), laplace.data(), n, n, eigenvalues.data(), eigenvectors.data());
-          block.data.insert(block.data.end(), eigenvectors.begin(), eigenvectors.end());
-          for(unsigned int i = 0; i < n; ++i)
-            values_data.push_back(eigenvalues[i] + factor_mass / dim);
-        }
-        block.data.insert(block.data.end(), values_data.begin(), values_data.end());
 
-        std::array<unsigned int, 2 * dim + 1> key;
+        std::array<unsigned int, dim + 1> key;
         key[0] = interface ? 1 : 0;
         for(unsigned int d = 0; d < dim; ++d)
-        {
-          key[d + 1]       = block.start[d];
-          key[dim + d + 1] = block.end[d];
-        }
+          key[d + 1] = get_shape(box, d);
         blocks[key].push_back(std::move(block));
       }
 
@@ -2657,6 +2669,7 @@ public:
       std::vector<const BlockInfo *> members;
       unsigned int                   time;
       bool                           interface;
+      std::array<unsigned int, dim>  shape;
     };
     std::vector<BatchInfo> batches;
     for(auto & [key, list] : blocks)
@@ -2675,6 +2688,8 @@ public:
         BatchInfo batch;
         batch.interface = key[0] == 1;
         batch.time      = 0;
+        for(unsigned int d = 0; d < dim; ++d)
+          batch.shape[d] = key[d + 1];
         for(unsigned int v = first; v < std::min<unsigned int>(first + n_lanes, list.size()); ++v)
         {
           batch.members.push_back(&list[order[v]]);
@@ -2764,7 +2779,6 @@ public:
       block_batch_end.push_back(end);
       for(unsigned int e = 0; e < n_stored; ++e)
       {
-        bool all_valid = true;
         for(unsigned int v = 0; v < n_lanes; ++v)
         {
           const BlockInfo *  block    = batch.members[v < n_fill ? v : 0];
@@ -2774,22 +2788,39 @@ public:
             replaced[position] ? numbers::invalid_unsigned_int : compressed_dof_indices[position];
           block_batch_fe_indices.push_back(index);
           block_batch_scratch_indices.push_back(scratch_indices[(b * n_stored + e) * n_lanes + v]);
-          all_valid = all_valid && index != numbers::invalid_unsigned_int;
         }
-        block_batch_unconstrained.push_back(all_valid ? 1 : 0);
       }
-      block_batch_data_offset.push_back(block_batch_data.size());
-      const unsigned int data_size = batch.members[0]->data.size();
-      const unsigned int offset    = block_batch_data.size();
-      block_batch_data.resize_fast(offset + data_size);
-      for(unsigned int i = 0; i < data_size; ++i)
-        for(unsigned int v = 0; v < n_lanes; ++v)
-          block_batch_data[offset + i][v] = batch.members[v < n_fill ? v : 0]->data[i];
+      // the shapes, from the key of the batch's blocks, and the geometry
+      // factors per lane: factor_laplace / h_d^2 for the eigenvalues of
+      // direction d, and 1 / (h_0 h_1 h_2) for the normalization of the
+      // eigenvectors, see do_block_batch()
+      std::array<unsigned int, dim> shape;
+      for(unsigned int d = 0; d < dim; ++d)
+        shape[d] = batch.shape[d];
+      block_batch_shape.push_back(shape);
+      const unsigned int offset = block_batch_geometry.size();
+      block_batch_geometry.resize_fast(offset + dim + 1);
+      for(unsigned int v = 0; v < n_lanes; ++v)
+      {
+        const BlockInfo * block = batch.members[v < n_fill ? v : 0];
+        double            prod  = 1.;
+        for(unsigned int d = 0; d < dim; ++d)
+        {
+          block_batch_geometry[offset + d][v] = factor_laplace / (block->h[d] * block->h[d]);
+          prod *= block->h[d];
+        }
+        block_batch_geometry[offset + dim][v] = 1. / prod;
+      }
+      block_batch_entity_index.push_back(block_batch_entities.size());
+      for(const unsigned int e : batch.members[0]->owned_entities)
+        block_batch_entities.push_back(e);
       VectorizedArray<Number> mask = 0.;
       for(unsigned int v = 0; v < n_fill; ++v)
         mask[v] = 1.;
       block_batch_mask.push_back(mask);
     }
+    block_batch_entity_index.push_back(block_batch_entities.size());
+    block_factor_mass = factor_mass;
     block_batch_index.push_back(0);
     for(const auto & list : order_after)
     {
@@ -4458,10 +4489,10 @@ private:
   // data of the vectorized block-Jacobi preconditioner, see
   // setup_block_batches(): per block batch the start of the owned index
   // range per direction, the gathered compressed indices into the vector
-  // and into the scratch array (n_stored entries with n_lanes indices each)
-  // with flags whether all lanes are valid, the offset into
-  // block_batch_data (eigenvectors per direction, then eigenvalues per
-  // direction) and the lane mask; the block batches in the order of
+  // and into the scratch array (n_stored entries with n_lanes indices each),
+  // the offsets of the 1D shapes per direction into block_shape_data
+  // (eigenvectors, then eigenvalues, for h = 1), dim + 1 geometry factors
+  // per lane, the owned entities, and the lane mask; the block batches in the order of
   // execution with the range run after each cell batch (the last one after
   // the loop); the leftovers with their inverse diagonal; the chunks whose
   // residual is needed after the loop; and a vector with zero ghost entries
@@ -4469,9 +4500,12 @@ private:
   std::vector<std::array<unsigned char, dim>> block_batch_end;
   std::vector<unsigned int>                   block_batch_fe_indices;
   std::vector<unsigned int>                   block_batch_scratch_indices;
-  std::vector<unsigned char>                  block_batch_unconstrained;
-  std::vector<unsigned int>                   block_batch_data_offset;
-  AlignedVector<VectorizedArray<Number>>      block_batch_data;
+  std::vector<std::array<unsigned int, dim>>  block_batch_shape;
+  AlignedVector<VectorizedArray<Number>>      block_batch_geometry;
+  std::vector<unsigned int>                   block_batch_entity_index;
+  std::vector<unsigned char>                  block_batch_entities;
+  std::vector<Number>                         block_shape_data;
+  Number                                      block_factor_mass = 0;
   AlignedVector<VectorizedArray<Number>>      block_batch_mask;
   std::vector<unsigned int>                   block_batch_index;
   std::vector<unsigned int>                   block_batch_order;
@@ -4512,42 +4546,173 @@ private:
       AssertThrow(false, ExcMessage("Degree " + std::to_string(degree) + " not instantiated"));
   }
 
-  // Read the cell values of a block batch with the gathered indices
-  template<int degree, typename SrcVectorType>
+  // Call f(e, length, positions) for the owned entities e of block batch
+  // b (the same for all lanes, see setup_block_batches()), with the length
+  // of the entity's run of nodes and the positions of these nodes in the
+  // owned box (lexicographic with extents n), in the order of the run
+  template<int degree, typename F>
   void
-  read_block_batch(const SrcVectorType &             src,
-                   const std::vector<unsigned int> & indices_all,
-                   const unsigned int                b,
-                   VectorizedArray<Number> *         values) const
+  for_each_owned_entity(const unsigned int                    b,
+                        const std::array<unsigned int, dim> & n,
+                        const F &                             f) const
   {
-    constexpr unsigned int dofs_per_cell = Utilities::pow(degree + 1, dim);
-    constexpr unsigned int n_stored      = Utilities::pow(3, dim);
-    if constexpr(degree <= 2)
+    constexpr unsigned int nn = degree + 1;
+    unsigned int           positions[Utilities::pow(degree > 1 ? degree - 1 : 1, dim)];
+    const auto &           start = block_batch_start[b];
+    for(unsigned int i = block_batch_entity_index[b]; i < block_batch_entity_index[b + 1]; ++i)
     {
-      const unsigned int *  indices       = indices_all.data() + b * n_stored * n_lanes;
-      const unsigned char * unconstrained = block_batch_unconstrained.data() + b * n_stored;
-      for(unsigned int i = 0; i < dofs_per_cell; ++i)
-        if(unconstrained[i])
-          for(unsigned int v = 0; v < n_lanes; ++v)
-            values[i][v] = src.local_element(indices[i * n_lanes + v]);
-        else
+      const unsigned int          e = block_batch_entities[i];
+      std::array<unsigned int, 3> begin{{0, 0, 0}}, end{{1, 1, 1}}, stride{{0, 0, 0}};
+      for(unsigned int d = 0, j = e, s = 1; d < dim; ++d, j /= 3)
+      {
+        const unsigned int c = j % 3;
+        begin[d]             = (c == 0 ? 0 : (c == 1 ? 1 : nn - 1)) - start[d];
+        end[d]               = (c == 0 ? 1 : (c == 1 ? nn - 1 : nn)) - start[d];
+        stride[d]            = s;
+        s *= n[d];
+      }
+      unsigned int length = 0;
+      for(unsigned int i2 = begin[2]; i2 < end[2]; ++i2)
+        for(unsigned int i1 = begin[1]; i1 < end[1]; ++i1)
+          for(unsigned int i0 = begin[0]; i0 < end[0]; ++i0)
+            positions[length++] = i0 + i1 * stride[1] + i2 * stride[2];
+      f(e, length, static_cast<const unsigned int *>(positions));
+    }
+  }
+
+  // out = M in along a direction with n entries and the given stride
+  // (transpose: M^T), for n_total entries in all; M has n rows of n entries
+  template<int n, int stride, int n_total, bool transpose>
+  static inline __attribute__((always_inline)) void
+  apply_1d(const Number * __restrict m,
+           const VectorizedArray<Number> * __restrict in,
+           VectorizedArray<Number> * __restrict out)
+  {
+    for(int o = 0; o < n_total / (n * stride); ++o)
+      for(int s = 0; s < stride; ++s)
+      {
+        const VectorizedArray<Number> * i_in  = in + o * n * stride + s;
+        VectorizedArray<Number> *       i_out = out + o * n * stride + s;
+        for(int i = 0; i < n; ++i)
         {
-          values[i] = 0.;
-          for(unsigned int v = 0; v < n_lanes; ++v)
-            if(indices[i * n_lanes + v] != numbers::invalid_unsigned_int)
-              values[i][v] = src.local_element(indices[i * n_lanes + v]);
+          VectorizedArray<Number> sum = (transpose ? m[i] : m[i * n]) * i_in[0];
+          for(int j = 1; j < n; ++j)
+            sum += (transpose ? m[j * n + i] : m[i * n + j]) * i_in[j * stride];
+          i_out[i * stride] = sum;
         }
+      }
+  }
+
+  // Same as apply_1d() with the sizes given at run time
+  static void
+  apply_1d_runtime(const unsigned int n,
+                   const unsigned int stride,
+                   const unsigned int n_total,
+                   const bool         transpose,
+                   const Number * __restrict m,
+                   const VectorizedArray<Number> * __restrict in,
+                   VectorizedArray<Number> * __restrict out)
+  {
+    for(unsigned int o = 0; o < n_total / (n * stride); ++o)
+      for(unsigned int s = 0; s < stride; ++s)
+      {
+        const VectorizedArray<Number> * i_in  = in + o * n * stride + s;
+        VectorizedArray<Number> *       i_out = out + o * n * stride + s;
+        for(unsigned int i = 0; i < n; ++i)
+        {
+          VectorizedArray<Number> sum = VectorizedArray<Number>();
+          for(unsigned int j = 0; j < n; ++j)
+            sum += (transpose ? m[j * n + i] : m[i * n + j]) * i_in[j * stride];
+          i_out[i * stride] = sum;
+        }
+      }
+  }
+
+  // Inverse of the surrogate blocks of a block batch by fast
+  // diagonalization in place on the owned box (lexicographic, extents n),
+  // with the 1D shapes of setup_block_batches() (eigenvectors V and
+  // eigenvalues l for h = 1) and the geometry factors g per lane: for
+  // extent h, the 1D eigenvectors are V / sqrt(h) and the eigenvalues
+  // l factor_laplace / h^2, so
+  //   P^{-1} = (V x V x V) diag(1 / (h_0 h_1 h_2 (sum_d g_d l_d + m))) (V x V x V)^T
+  // with g_d = factor_laplace / h_d^2, g_dim = 1 / (h_0 h_1 h_2), and the
+  // mass factor m. The sizes are template arguments if n0 > 0 (dim = 3),
+  // otherwise taken from 'n' at run time.
+  template<int n0, int n1, int n2>
+  void
+  fast_diagonalization(const std::array<unsigned int, dim> &   n,
+                       const std::array<const Number *, dim> & vectors,
+                       const std::array<const Number *, dim> & values,
+                       const VectorizedArray<Number> *         g,
+                       VectorizedArray<Number> *               data) const
+  {
+    constexpr bool              fixed   = n0 > 0 && dim == 3;
+    constexpr unsigned int      n_fixed = fixed ? n0 * n1 * n2 : 1;
+    VectorizedArray<Number>     tmp[fixed ? n_fixed : Utilities::pow(9, dim)];
+    std::array<unsigned int, 3> s{{1, 1, 1}};
+    for(unsigned int d = 0; d < dim; ++d)
+      s[d] = fixed ? (d == 0 ? n0 : (d == 1 ? n1 : n2)) : n[d];
+    const unsigned int n_total = s[0] * s[1] * s[2];
+
+    if constexpr(fixed)
+    {
+      apply_1d<n0, 1, n_fixed, true>(vectors[0], data, tmp);
+      apply_1d<n1, n0, n_fixed, true>(vectors[1], tmp, data);
+      apply_1d<n2, n0 * n1, n_fixed, true>(vectors[2], data, tmp);
     }
     else
-      read_dof_values_compressed<degree, degree + 1, 1>(
-        src, indices_all, block_batch_unconstrained, b, {}, true, values);
+    {
+      // forward transforms alternating between data and tmp, ending in tmp
+      VectorizedArray<Number> * bufs[2] = {data, tmp};
+      for(unsigned int d = 0, stride = 1; d < dim; stride *= n[d], ++d)
+        apply_1d_runtime(n[d], stride, n_total, true, vectors[d], bufs[d % 2], bufs[(d + 1) % 2]);
+      if(dim % 2 == 0)
+        for(unsigned int i = 0; i < n_total; ++i)
+          tmp[i] = data[i];
+    }
+
+    for(unsigned int i2 = 0, c = 0; i2 < s[2]; ++i2)
+    {
+      const VectorizedArray<Number> lz = dim == 3 ?
+                                           values[dim - 1][i2] * g[dim - 1] + block_factor_mass :
+                                           VectorizedArray<Number>(block_factor_mass);
+      for(unsigned int i1 = 0; i1 < s[1]; ++i1)
+      {
+        const VectorizedArray<Number> lyz = values[1][i1] * g[1] + lz;
+        for(unsigned int i0 = 0; i0 < s[0]; ++i0, ++c)
+          tmp[c] = tmp[c] * g[dim] / (values[0][i0] * g[0] + lyz);
+      }
+    }
+
+    if constexpr(fixed)
+    {
+      apply_1d<n2, n0 * n1, n_fixed, false>(vectors[2], tmp, data);
+      apply_1d<n1, n0, n_fixed, false>(vectors[1], data, tmp);
+      apply_1d<n0, 1, n_fixed, false>(vectors[0], tmp, data);
+    }
+    else
+    {
+      // backward transforms in reverse order, ending in data
+      VectorizedArray<Number> * bufs[2] = {tmp, data};
+      unsigned int              stride  = n_total;
+      for(unsigned int step = 0; step < dim; ++step)
+      {
+        const unsigned int d = dim - 1 - step;
+        stride /= n[d];
+        apply_1d_runtime(
+          n[d], stride, n_total, false, vectors[d], bufs[step % 2], bufs[(step + 1) % 2]);
+      }
+      if(dim % 2 == 0)
+        for(unsigned int i = 0; i < n_total; ++i)
+          data[i] = tmp[i];
+    }
   }
 
   // Run a block batch: with from_scratch, the residual is rhs (in 'src')
   // minus the result of the operator taken from the scratch array,
   // otherwise it is read from 'src'. Apply the inverse of the surrogate
   // blocks on the owned nodes and add factor times the result on the owned
-  // nodes (zero elsewhere) into dst.
+  // nodes into dst. Only the owned entities are read and written.
   template<int degree, bool from_scratch>
   void
   do_block_batch(const unsigned int b,
@@ -4556,138 +4721,87 @@ private:
                  VectorType &       dst,
                  const Number       factor) const
   {
-    constexpr unsigned int  nn            = degree + 1;
-    constexpr unsigned int  dofs_per_cell = Utilities::pow(nn, dim);
-    constexpr unsigned int  n_stored      = Utilities::pow(3, dim);
-    VectorizedArray<Number> values[dofs_per_cell];
-    read_block_batch<degree>(src, block_batch_fe_indices, b, values);
-
-    // owned sub-tensor of the residual; only the owned nodes are valid in
-    // the scratch array
-    const std::array<unsigned char, dim> & start = block_batch_start[b];
-    std::array<unsigned int, dim>          size;
+    constexpr unsigned int        nn         = degree + 1;
+    constexpr unsigned int        n_stored   = Utilities::pow(3, dim);
+    constexpr unsigned int        max_length = Utilities::pow(degree > 1 ? degree - 1 : 1, dim);
+    std::array<unsigned int, dim> n;
     for(unsigned int d = 0; d < dim; ++d)
-      size[d] = block_batch_end[b][d] - start[d];
-    const auto owned_position =
-      [&](const unsigned int i0, const unsigned int i1, const unsigned int i2) {
-        return ((i2 + (dim == 3 ? start[dim - 1] : 0)) * nn + i1 + start[1]) * nn + i0 + start[0];
-      };
-    VectorizedArray<Number> owned[dofs_per_cell];
-    if constexpr(from_scratch)
-    {
-      VectorizedArray<Number>                                  matvec[dofs_per_cell];
-      typename ExaDG::ScratchMatrixVectorProduct<Number>::View view{
-        const_cast<Number *>(scratch_array)};
-      read_block_batch<degree>(view, block_batch_scratch_indices, b, matvec);
-      for(unsigned int i2 = 0, c = 0; i2 < (dim == 3 ? size[dim - 1] : 1); ++i2)
-        for(unsigned int i1 = 0; i1 < size[1]; ++i1)
-          for(unsigned int i0 = 0; i0 < size[0]; ++i0, ++c)
-          {
-            const unsigned int p = owned_position(i0, i1, i2);
-            owned[c]             = values[p] - matvec[p];
-          }
-    }
-    else
-      for(unsigned int i2 = 0, c = 0; i2 < (dim == 3 ? size[dim - 1] : 1); ++i2)
-        for(unsigned int i1 = 0; i1 < size[1]; ++i1)
-          for(unsigned int i0 = 0; i0 < size[0]; ++i0, ++c)
-            owned[c] = values[owned_position(i0, i1, i2)];
+      n[d] = block_batch_end[b][d] - block_batch_start[b][d];
+    const unsigned int * fe_indices = block_batch_fe_indices.data() + b * n_stored * n_lanes;
+    [[maybe_unused]] const unsigned int * scratch_indices =
+      block_batch_scratch_indices.data() + b * n_stored * n_lanes;
 
-    const VectorizedArray<Number> * data = block_batch_data.data() + block_batch_data_offset[b];
-    std::array<const VectorizedArray<Number> *, dim> eigenvectors, eigenvalues;
-    {
-      const VectorizedArray<Number> * ptr = data;
-      for(unsigned int d = 0; d < dim; ++d)
-      {
-        eigenvectors[d] = ptr;
-        ptr += size[d] * size[d];
-      }
-      for(unsigned int d = 0; d < dim; ++d)
-      {
-        eigenvalues[d] = ptr;
-        ptr += size[d];
-      }
-    }
-    bool uniform = true;
+    // residual on the owned box
+    VectorizedArray<Number> owned[Utilities::pow(nn, dim)];
+    VectorizedArray<Number> run[max_length];
+    for_each_owned_entity<degree>(
+      b, n, [&](const unsigned int e, const unsigned int length, const unsigned int * positions) {
+        vectorized_load_and_transpose(length, src.begin(), fe_indices + e * n_lanes, run);
+        if constexpr(from_scratch)
+        {
+          VectorizedArray<Number> matvec[max_length];
+          vectorized_load_and_transpose(length,
+                                        scratch_array,
+                                        scratch_indices + e * n_lanes,
+                                        matvec);
+          for(unsigned int i = 0; i < length; ++i)
+            run[i] -= matvec[i];
+        }
+        for(unsigned int i = 0; i < length; ++i)
+          owned[positions[i]] = run[i];
+      });
+
+    // fast diagonalization, with fixed sizes for the common boxes of degree
+    // or degree + 1 nodes per direction
+    std::array<const Number *, dim> vectors, values;
     for(unsigned int d = 0; d < dim; ++d)
-      uniform = uniform && size[d] == degree;
-    if(uniform)
-      dealii::internal::TensorProductMatrixSymmetricSum::apply_inverse<degree>(
-        owned, owned, degree, eigenvectors, eigenvalues);
+    {
+      vectors[d] = block_shape_data.data() + block_batch_shape[b][d];
+      values[d]  = vectors[d] + n[d] * n[d];
+    }
+    const VectorizedArray<Number> * g     = block_batch_geometry.data() + b * (dim + 1);
+    bool                            fixed = dim == 3;
+    for(unsigned int d = 0; d < dim; ++d)
+      fixed = fixed && (n[d] == degree || n[d] == degree + 1);
+    if(fixed)
+      switch((n[0] - degree) + 2 * (n[1] - degree) + 4 * (n[dim - 1] - degree))
+      {
+        case 0:
+          fast_diagonalization<degree, degree, degree>(n, vectors, values, g, owned);
+          break;
+        case 1:
+          fast_diagonalization<nn, degree, degree>(n, vectors, values, g, owned);
+          break;
+        case 2:
+          fast_diagonalization<degree, nn, degree>(n, vectors, values, g, owned);
+          break;
+        case 3:
+          fast_diagonalization<nn, nn, degree>(n, vectors, values, g, owned);
+          break;
+        case 4:
+          fast_diagonalization<degree, degree, nn>(n, vectors, values, g, owned);
+          break;
+        case 5:
+          fast_diagonalization<nn, degree, nn>(n, vectors, values, g, owned);
+          break;
+        case 6:
+          fast_diagonalization<degree, nn, nn>(n, vectors, values, g, owned);
+          break;
+        default:
+          fast_diagonalization<nn, nn, nn>(n, vectors, values, g, owned);
+      }
     else
-      apply_inverse_anisotropic<nn>(size, eigenvectors, eigenvalues, owned);
+      fast_diagonalization<0, 0, 0>(n, vectors, values, g, owned);
 
-    // scatter back with the lane mask and the factor
+    // add factor times the result on the owned entities, with the lane mask:
+    // lanes without a block repeat the first lane and add zero
     const VectorizedArray<Number> scale = block_batch_mask[b] * factor;
-    for(unsigned int i = 0; i < dofs_per_cell; ++i)
-      values[i] = VectorizedArray<Number>();
-    for(unsigned int i2 = 0, c = 0; i2 < (dim == 3 ? size[dim - 1] : 1); ++i2)
-      for(unsigned int i1 = 0; i1 < size[1]; ++i1)
-        for(unsigned int i0 = 0; i0 < size[0]; ++i0, ++c)
-          values[owned_position(i0, i1, i2)] = owned[c] * scale;
-
-    if constexpr(degree <= 2)
-    {
-      const unsigned int * indices = block_batch_fe_indices.data() + b * n_stored * n_lanes;
-      for(unsigned int i = 0; i < dofs_per_cell; ++i)
-        for(unsigned int v = 0; v < n_lanes; ++v)
-          if(indices[i * n_lanes + v] != numbers::invalid_unsigned_int)
-            dst.local_element(indices[i * n_lanes + v]) += values[i][v];
-    }
-    else
-      distribute_local_to_global_compressed<degree, degree + 1, 1>(
-        dst, block_batch_fe_indices, block_batch_unconstrained, b, {}, true, values);
-  }
-
-  // Fast diagonalization with different sizes per direction (up to
-  // max_size), in place
-  template<int max_size>
-  static void
-  apply_inverse_anisotropic(const std::array<unsigned int, dim> &                    size,
-                            const std::array<const VectorizedArray<Number> *, dim> & eigenvectors,
-                            const std::array<const VectorizedArray<Number> *, dim> & eigenvalues,
-                            VectorizedArray<Number> *                                data)
-  {
-    constexpr unsigned int  max_total = Utilities::pow(max_size, dim);
-    VectorizedArray<Number> tmp[max_total];
-    unsigned int            n_total = 1;
-    for(unsigned int d = 0; d < dim; ++d)
-      n_total *= size[d];
-    const auto apply_1d = [&](const unsigned int direction, const bool transpose) {
-      const unsigned int              n      = size[direction];
-      const VectorizedArray<Number> * matrix = eigenvectors[direction];
-      unsigned int                    stride = 1;
-      for(unsigned int d = 0; d < direction; ++d)
-        stride *= size[d];
-      const unsigned int n_outer = n_total / (stride * n);
-      for(unsigned int o = 0; o < n_outer; ++o)
-        for(unsigned int s = 0; s < stride; ++s)
-        {
-          const unsigned int base = o * stride * n + s;
-          for(unsigned int i = 0; i < n; ++i)
-          {
-            VectorizedArray<Number> sum = VectorizedArray<Number>();
-            for(unsigned int j = 0; j < n; ++j)
-              sum += (transpose ? matrix[j * n + i] : matrix[i * n + j]) * data[base + j * stride];
-            tmp[base + i * stride] = sum;
-          }
-        }
-      for(unsigned int i = 0; i < n_total; ++i)
-        data[i] = tmp[i];
-    };
-    for(unsigned int d = 0; d < dim; ++d)
-      apply_1d(d, true);
-    for(unsigned int i2 = 0, c = 0; i2 < (dim == 3 ? size[2] : 1); ++i2)
-      for(unsigned int i1 = 0; i1 < size[1]; ++i1)
-        for(unsigned int i0 = 0; i0 < size[0]; ++i0, ++c)
-        {
-          VectorizedArray<Number> sum = eigenvalues[0][i0] + eigenvalues[1][i1];
-          if constexpr(dim == 3)
-            sum += eigenvalues[2][i2];
-          data[c] /= sum;
-        }
-    for(unsigned int d = dim; d-- > 0;)
-      apply_1d(d, false);
+    for_each_owned_entity<degree>(
+      b, n, [&](const unsigned int e, const unsigned int length, const unsigned int * positions) {
+        for(unsigned int i = 0; i < length; ++i)
+          run[i] = owned[positions[i]] * scale;
+        vectorized_transpose_and_store(true, length, run, fe_indices + e * n_lanes, dst.begin());
+      });
   }
 
   ObserverPointer<const DoFHandler<dim>> dof_handler;
@@ -6099,6 +6213,49 @@ public:
     }
   }
 
+  // Restriction of the DG vector 'rhs' to the FE space of 'fe_operator'
+  // into dst, as vmult_residual_and_restrict_to_fe() with a zero solution
+  // but without the matrix-vector product and its data exchange
+  void
+  restrict_to_fe(const VectorType &                     rhs,
+                 const LaplaceOperatorFE<dim, Number> & fe_operator,
+                 VectorType &                           dst) const
+  {
+    AssertThrow(dof_indices.size() == fe_operator.n_cell_batches(),
+                ExcMessage("The DG and FE operators must use the same cell batches, see the "
+                           "cell order of LaplaceOperatorDG::reinit()"));
+    if(!fe_operator.uses_patch_layout())
+      dst = 0;
+    else if(dst.has_ghost_elements())
+      dst.zero_out_ghost_values();
+
+    const unsigned int degree = shape_info.data[0].fe_degree;
+    for(unsigned int cell = 0; cell < dof_indices.size(); ++cell)
+    {
+      if(degree == 1)
+        do_residual_operation<1, false>(cell, rhs, rhs, fe_operator, dst);
+      else if(degree == 2)
+        do_residual_operation<2, false>(cell, rhs, rhs, fe_operator, dst);
+      else if(degree == 3)
+        do_residual_operation<3, false>(cell, rhs, rhs, fe_operator, dst);
+      else if(degree == 4)
+        do_residual_operation<4, false>(cell, rhs, rhs, fe_operator, dst);
+#ifndef DEBUG
+      else if(degree == 5)
+        do_residual_operation<5, false>(cell, rhs, rhs, fe_operator, dst);
+      else if(degree == 6)
+        do_residual_operation<6, false>(cell, rhs, rhs, fe_operator, dst);
+      else if(degree == 7)
+        do_residual_operation<7, false>(cell, rhs, rhs, fe_operator, dst);
+      else if(degree == 8)
+        do_residual_operation<8, false>(cell, rhs, rhs, fe_operator, dst);
+#endif
+      else
+        AssertThrow(false, ExcMessage("Degree " + std::to_string(degree) + " not instantiated"));
+    }
+    fe_operator.compress_add(dst);
+  }
+
   void
   prolongate_and_add(VectorType &                           dg_solution,
                      const VectorType &                     fe_correction,
@@ -7412,7 +7569,9 @@ private:
       AssertThrow(false, ExcMessage("Degree " + std::to_string(degree) + " not instantiated"));
   }
 
-  template<int degree>
+  // Residual rhs - A solution on a cell batch restricted to the FE space;
+  // without 'with_product', the restriction of rhs alone (zero solution)
+  template<int degree, bool with_product = true>
   void
   do_residual_operation(const unsigned int                     cell,
                         const VectorType &                     rhs,
@@ -7426,29 +7585,35 @@ private:
     const auto &           shape_data    = shape_info.data[0];
 
     VectorizedArray<Number> quad_values[n_points], out_values[n_points];
-    read_cell_values<degree + 1, n_q_points_1d>(solution.begin(), dof_indices[cell], quad_values);
+    if constexpr(with_product)
+    {
+      read_cell_values<degree + 1, n_q_points_1d>(solution.begin(), dof_indices[cell], quad_values);
 
-    if(factor_laplace != 0)
-      compute_cell_lapl<n_q_points_1d>(
-        shape_data, mapping_info, cell, factor_mass, factor_laplace, quad_values, out_values);
+      if(factor_laplace != 0)
+        compute_cell_lapl<n_q_points_1d>(
+          shape_data, mapping_info, cell, factor_mass, factor_laplace, quad_values, out_values);
+      else
+        AssertThrow(false, ExcNotImplemented("Pure mass case not implemented yet"));
+
+      // Face integrals if Laplace factor is positive
+      if(factor_laplace != 0.)
+        for(unsigned int f = 0; f < 2 * dim; ++f)
+          compute_face<degree, true>(shape_data, solution, cell, f, quad_values, out_values);
+
+      if(!collocated)
+        Helper::basis_change_backward<dim, degree + 1, Number>(shape_data.shape_values_eo,
+                                                               out_values,
+                                                               out_values);
+    }
     else
-      AssertThrow(false, ExcNotImplemented("Pure mass case not implemented yet"));
-
-    // Face integrals if Laplace factor is positive
-    if(factor_laplace != 0.)
-      for(unsigned int f = 0; f < 2 * dim; ++f)
-        compute_face<degree, true>(shape_data, solution, cell, f, quad_values, out_values);
-
-    if(!collocated)
-      Helper::basis_change_backward<dim, degree + 1, Number>(shape_data.shape_values_eo,
-                                                             out_values,
-                                                             out_values);
+      (void)solution;
     vectorized_load_and_transpose(dofs_per_cell,
                                   rhs.begin(),
                                   dof_indices[cell].data(),
                                   quad_values);
-    for(unsigned int i = 0; i < dofs_per_cell; ++i)
-      quad_values[i] -= out_values[i];
+    if constexpr(with_product)
+      for(unsigned int i = 0; i < dofs_per_cell; ++i)
+        quad_values[i] -= out_values[i];
     // restriction as the transpose of the prolongation
     dg_to_fe_transpose<degree + 1>(quad_values);
     // with the patch layout, the cell batches are the patch batches, run
