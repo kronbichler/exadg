@@ -67,16 +67,16 @@ Driver<dim, Number>::setup()
                                                    "acoustic",
                                                    mpi_comm);
 
-  // setup PDE operator
+  // set up PDE operator
   pde_operator->setup();
 
   if(not is_throughput_study)
   {
-    // setup postprocessor
+    // set up postprocessor
     postprocessor = application->create_postprocessor();
     postprocessor->setup(*pde_operator);
 
-    // create and setup time integrator
+    // create and set up time integrator
     time_integrator = std::make_shared<TimeIntAdamsBashforthMoulton<Number>>(
       pde_operator, application->get_parameters(), postprocessor, mpi_comm, is_test);
     time_integrator->setup(application->get_parameters().restarted_simulation);

@@ -311,7 +311,7 @@ template<int dim, typename Number>
 void
 TimeIntBDF<dim, Number>::read_restart_vectors()
 {
-  // Setup vectors locally to read into.
+  // Set up vectors locally to read into.
   std::vector<VectorType> vectors_velocity;
   std::vector<VectorType> vectors_pressure;
   for(unsigned int i = 0; i < this->get_size_velocity(); i++)

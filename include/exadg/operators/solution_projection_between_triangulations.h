@@ -286,7 +286,7 @@ project_vectors(
   unsigned int const                                                       quad_index,
   GridToGridProjectionData<dim> const &                                    data)
 {
-  // Setup inverse mass operator.
+  // Set up inverse mass operator.
   InverseMassOperatorData<Number> inverse_mass_operator_data;
   inverse_mass_operator_data.dof_index                 = dof_index;
   inverse_mass_operator_data.quad_index                = quad_index;
@@ -531,7 +531,7 @@ grid_to_grid_projection(
   std::vector<std::vector<VectorType *>> &             target_vectors_per_dof_handler,
   GridToGridProjectionData<dim> const &                data)
 {
-  // Setup a single `dealii::MatrixFree` object with multiple `dealii::DoFHandler`s.
+  // Set up a single `dealii::MatrixFree` object with multiple `dealii::DoFHandler`s.
   MatrixFreeData<dim, Number> target_matrix_free_data;
 
   MappingFlags mapping_flags;

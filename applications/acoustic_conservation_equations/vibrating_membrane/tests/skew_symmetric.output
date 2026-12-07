@@ -70,11 +70,11 @@ Pressure and velocity:
 
 ... done!
 
-Setup acoustic conservation equations operator ...
+Set up acoustic conservation equations operator ...
 
 ... done!
 
-Setup Multistep time integrator ...
+Set up Multistep time integrator ...
 
 Calculation of time step size:
 
@@ -172,11 +172,11 @@ Pressure and velocity:
 
 ... done!
 
-Setup acoustic conservation equations operator ...
+Set up acoustic conservation equations operator ...
 
 ... done!
 
-Setup Multistep time integrator ...
+Set up Multistep time integrator ...
 
 Calculation of time step size:
 
@@ -274,11 +274,11 @@ Pressure and velocity:
 
 ... done!
 
-Setup acoustic conservation equations operator ...
+Set up acoustic conservation equations operator ...
 
 ... done!
 
-Setup Multistep time integrator ...
+Set up Multistep time integrator ...
 
 Calculation of time step size:
 
@@ -376,11 +376,11 @@ Pressure and velocity:
 
 ... done!
 
-Setup acoustic conservation equations operator ...
+Set up acoustic conservation equations operator ...
 
 ... done!
 
-Setup Multistep time integrator ...
+Set up Multistep time integrator ...
 
 Calculation of time step size:
 
@@ -478,11 +478,11 @@ Pressure and velocity:
 
 ... done!
 
-Setup acoustic conservation equations operator ...
+Set up acoustic conservation equations operator ...
 
 ... done!
 
-Setup Multistep time integrator ...
+Set up Multistep time integrator ...
 
 Calculation of time step size:
 
@@ -580,11 +580,11 @@ Pressure and velocity:
 
 ... done!
 
-Setup acoustic conservation equations operator ...
+Set up acoustic conservation equations operator ...
 
 ... done!
 
-Setup Multistep time integrator ...
+Set up Multistep time integrator ...
 
 Calculation of time step size:
 
@@ -682,11 +682,11 @@ Pressure and velocity:
 
 ... done!
 
-Setup acoustic conservation equations operator ...
+Set up acoustic conservation equations operator ...
 
 ... done!
 
-Setup Multistep time integrator ...
+Set up Multistep time integrator ...
 
 Calculation of time step size:
 

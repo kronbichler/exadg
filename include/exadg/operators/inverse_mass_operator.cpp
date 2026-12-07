@@ -113,7 +113,7 @@ InverseMassOperator<dim, n_components, Number>::initialize(
           "coefficients over a cell on non-hypercube elements, use apply_scale() in this case."));
 
       is_hypercube_element = false;
-      // setup mass matrix on reference element
+      // set up mass matrix on reference element
       {
         dealii::Triangulation<dim> triangulation;
         dealii::GridGenerator::reference_cell(triangulation, fe.reference_cell());
@@ -152,7 +152,7 @@ InverseMassOperator<dim, n_components, Number>::initialize(
   }
   else
   {
-    // Setup MassOperator as underlying operator for cell-wise direct/iterative inverse or global
+    // Set up MassOperator as underlying operator for cell-wise direct/iterative inverse or global
     // solve.
     MassOperatorData<dim, Number> mass_operator_data;
     mass_operator_data.dof_index                    = dof_index;

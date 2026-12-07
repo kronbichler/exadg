@@ -61,7 +61,7 @@ template<typename Number>
 void
 TimeIntExplRKBase<Number>::setup(bool const do_restart)
 {
-  pcout << std::endl << "Setup time integrator ..." << std::endl;
+  pcout << std::endl << "Set up time integrator ..." << std::endl;
 
   // initialize time integrator
   initialize_time_integrator();

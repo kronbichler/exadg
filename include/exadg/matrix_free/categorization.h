@@ -58,7 +58,7 @@ do_cell_based_loops(dealii::Triangulation<dim> const & tria,
 
   unsigned int const n_faces_per_cell = tria.get_reference_cells()[0].n_faces();
 
-  // ... setup scaling factor
+  // ... set up scaling factor
   std::vector<unsigned int> factors(n_faces_per_cell);
 
   std::map<unsigned int, unsigned int> bid_map;

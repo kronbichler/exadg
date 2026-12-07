@@ -135,7 +135,7 @@ SpatialOperatorBase<dim, Number>::project_to_restart_space(
   for(VectorType const * vec : src)
     vec->update_ghost_values();
 
-  // setup `dealii::FEValues`
+  // set up `dealii::FEValues`
   dealii::FiniteElement<dim> const & fe_src = src_dof_handler.get_fe();
   dealii::FiniteElement<dim> const & fe_dst = dst_dof_handler_restart.get_fe();
 
@@ -732,7 +732,7 @@ SpatialOperatorBase<dim, Number>::initialize_operators(std::string const & dof_i
                               div_penalty_data,
                               conti_penalty_data);
 
-    // setup projection operator
+    // set up projection operator
     ProjectionOperatorData<dim> data;
     data.use_divergence_penalty = param.use_divergence_penalty;
     data.use_continuity_penalty = param.use_continuity_penalty;
@@ -871,7 +871,7 @@ void
 SpatialOperatorBase<dim, Number>::setup_without_matrix_free_operators()
 {
   pcout << std::endl
-        << "Setup incompressible Navier-Stokes operator without dealii::MatrixFree operators ..."
+        << "Set up incompressible Navier-Stokes operator without dealii::MatrixFree operators ..."
         << std::endl
         << std::flush;
 
@@ -990,7 +990,7 @@ SpatialOperatorBase<dim, Number>::setup(
   std::string const &                                    dof_index_temperature)
 {
   pcout << std::endl
-        << "Setup incompressible Navier-Stokes operator ..." << std::endl
+        << "Set up incompressible Navier-Stokes operator ..." << std::endl
         << std::flush;
 
   // MatrixFree
@@ -2195,7 +2195,7 @@ SpatialOperatorBase<dim, Number>::compute_streamfunction(VectorType &       dst,
   initialize_vector_velocity_scalar(rhs);
   rhs_operator.apply(rhs, src);
 
-  // setup Laplace operator for scalar velocity vector
+  // set up Laplace operator for scalar velocity vector
   Poisson::LaplaceOperatorData<0, dim> laplace_operator_data;
   laplace_operator_data.dof_index  = get_dof_index_velocity_scalar();
   laplace_operator_data.quad_index = get_quad_index_velocity_standard();
@@ -2225,7 +2225,7 @@ SpatialOperatorBase<dim, Number>::compute_streamfunction(VectorType &       dst,
                               laplace_operator_data,
                               true /* assemble_matrix */);
 
-  // setup preconditioner
+  // set up preconditioner
   std::shared_ptr<PreconditionerBase<Number>> preconditioner;
 
   // use multigrid preconditioner with Chebyshev smoother

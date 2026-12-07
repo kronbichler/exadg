@@ -96,7 +96,7 @@ main(int argc, char ** argv)
     if(dealii::Utilities::MPI::this_mpi_process(mpi_comm) == 0)
     {
       std::cout << "To run the program, use:      ./solver input_file" << std::endl
-                << "To setup the input file, use: ./solver input_file --help" << std::endl;
+                << "To set up the input file, use: ./solver input_file --help" << std::endl;
     }
 
     return 0;

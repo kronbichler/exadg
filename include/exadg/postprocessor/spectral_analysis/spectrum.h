@@ -105,7 +105,7 @@ public:
     this->size = s.size;
     this->bins = s.bins;
 
-    // setup global size of output arrays...
+    // set up global size of output arrays...
     n = new ptrdiff_t[dim];
     for(int i = 0; i < dim - 1; i++)
       n[i] = N;

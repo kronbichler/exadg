@@ -193,7 +193,7 @@ Driver<dim, Number>::setup()
       application->get_parameters().solver_settings_extruded.extrapolation_diagnostic_interval > 0);
   }
 
-  // setup Navier-Stokes operator
+  // set up Navier-Stokes operator
   pde_operator->setup();
 
   if(not is_throughput_study)

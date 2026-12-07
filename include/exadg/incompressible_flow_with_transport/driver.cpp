@@ -217,7 +217,7 @@ Driver<dim, Number>::setup()
         "Parameter use_cell_based_face_loops should be the same for fluid and scalar transport."));
   }
 
-  // setup Navier-Stokes operator
+  // set up Navier-Stokes operator
   if(application->fluid->get_parameters().boussinesq_term)
   {
     // assume that the first scalar field with index 0 is the active scalar that
@@ -229,7 +229,7 @@ Driver<dim, Number>::setup()
     fluid_operator->setup(matrix_free, matrix_free_data);
   }
 
-  // setup convection-diffusion operator
+  // set up convection-diffusion operator
   for(unsigned int i = 0; i < n_scalars; ++i)
   {
     scalar_operator[i]->setup(matrix_free,
@@ -245,7 +245,7 @@ Driver<dim, Number>::setup()
     scalar_operator[0]->initialize_dof_vector(temperature);
   }
 
-  // setup postprocessor
+  // set up postprocessor
   fluid_postprocessor = application->fluid->create_postprocessor();
   fluid_postprocessor->setup(*fluid_operator);
 
@@ -347,7 +347,7 @@ Driver<dim, Number>::set_start_time() const
 {
   double time = std::numeric_limits<double>::max();
 
-  // Setup time integrator and get time step size
+  // Set up time integrator and get time step size
   if(application->fluid->get_parameters().solver_type == IncNS::SolverType::Unsteady)
     time = std::min(time, fluid_time_integrator->get_time());
 
@@ -379,7 +379,7 @@ Driver<dim, Number>::synchronize_time_step_size() const
 
   if(application->fluid->get_parameters().solver_type == IncNS::SolverType::Unsteady)
   {
-    // Setup time integrator and get time step size
+    // Set up time integrator and get time step size
     double time_step_size_fluid = std::numeric_limits<double>::max();
 
     IncNS::Parameters const & fluid_param = application->fluid->get_parameters();

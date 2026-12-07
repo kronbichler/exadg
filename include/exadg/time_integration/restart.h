@@ -125,7 +125,7 @@ get_vectors_per_block(std::vector<BlockVectorType *> const & block_vectors)
   return vectors_per_block;
 }
 
-/** Utility function to setup a `BlockVector` given a vector
+/** Utility function to set up a `BlockVector` given a vector
  * of `DoFHandlers` only containing owned DoFs. This can be used
  * in combination with `get_vectors_per_block()` to obtain vectors
  * of VectorType pointers as required for `dealii::SolutionTransfer`.
@@ -138,7 +138,7 @@ get_block_vectors_from_dof_handlers(
 {
   unsigned int const n_blocks = dof_handlers.size();
 
-  // Setup first `BlockVector`
+  // Set up first `BlockVector`
   BlockVectorType block_vector(n_blocks);
   for(unsigned int i = 0; i < n_blocks; ++i)
   {

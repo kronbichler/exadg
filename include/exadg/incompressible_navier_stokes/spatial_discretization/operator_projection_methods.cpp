@@ -94,7 +94,7 @@ template<int dim, typename Number>
 void
 OperatorProjectionMethods<dim, Number>::initialize_laplace_operator()
 {
-  // setup Laplace operator
+  // set up Laplace operator
   Poisson::LaplaceOperatorData<0, dim> laplace_operator_data;
   laplace_operator_data.dof_index  = this->get_dof_index_pressure();
   laplace_operator_data.quad_index = this->get_quad_index_pressure();
@@ -165,7 +165,7 @@ template<int dim, typename Number>
 void
 OperatorProjectionMethods<dim, Number>::setup_preconditioner_pressure_poisson()
 {
-  // setup preconditioner
+  // set up preconditioner
   if(this->param.preconditioner_pressure_poisson == PreconditionerPressurePoisson::None)
   {
     // do nothing, preconditioner will not be used
@@ -348,7 +348,7 @@ OperatorProjectionMethods<dim, Number>::setup_momentum_solver()
     // nonlinear_operator
     nonlinear_operator.initialize(*this);
 
-    // setup Newton solver
+    // set up Newton solver
     momentum_newton_solver = std::make_shared<Newton::Solver<VectorType,
                                                              NonlinearMomentumOperator<dim, Number>,
                                                              MomentumOperator<dim, Number>,
