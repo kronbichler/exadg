@@ -1532,6 +1532,20 @@ private:
     // every sample when the mesh is static.
     my_pp_data.line_plot_data.ale_formulation = this->param.ale_formulation;
 
+    // statistics on the xy plane, averaged in z-direction, with the same
+    // sampling as the line statistics, accumulated over the whole run and
+    // written at its end as a single high-order VTU file into the directory
+    // of the VTU output, named like the directory of the line statistics
+    my_pp_data.plane_data.time_control_data_statistics =
+      my_pp_data.line_plot_data.time_control_data_statistics;
+    my_pp_data.plane_data.directory = pp_data.output_data.directory;
+    {
+      std::string statistics_name = my_pp_data.line_plot_data.directory;
+      statistics_name.pop_back();
+      my_pp_data.plane_data.filename = statistics_name.substr(statistics_name.rfind('/') + 1);
+    }
+    my_pp_data.plane_data.viscosity = viscosity;
+
     // calculation of flow rate (use volume-based computation)
     my_pp_data.mean_velocity_data.calculate = true;
     my_pp_data.mean_velocity_data.directory =

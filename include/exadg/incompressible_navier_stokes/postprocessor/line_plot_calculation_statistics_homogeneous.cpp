@@ -843,6 +843,12 @@ template<int dim, typename Number>
 void
 LinePlotCalculatorStatisticsHomogeneous<dim, Number>::write_output(double const time)
 {
+  // Nothing to write without samples, e.g. in the first time step of a run
+  // (where no time step has been sampled yet) or when the output was already
+  // written in the same time step; the averages would be NaN.
+  if(number_of_samples == 0)
+    return;
+
   do_write_output(time);
 
   if(data.reset_integral_on_write)

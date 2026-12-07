@@ -25,6 +25,7 @@
 // ExaDG
 #include <exadg/incompressible_navier_stokes/postprocessor/line_plot_calculation_statistics_homogeneous.h>
 #include <exadg/incompressible_navier_stokes/postprocessor/mean_velocity_calculator.h>
+#include <exadg/incompressible_navier_stokes/postprocessor/plane_statistics_calculator_extruded.h>
 #include <exadg/incompressible_navier_stokes/spatial_discretization/operator_consistent_splitting_extruded.h>
 #include <exadg/incompressible_navier_stokes/spatial_discretization/operators/momentum_operator_rt.h>
 
@@ -40,6 +41,10 @@ struct MyPostProcessorData
   PostProcessorData<dim>          pp_data;
   MeanVelocityCalculatorData<dim> mean_velocity_data;
   LinePlotDataStatistics<dim>     line_plot_data;
+
+  // statistics averaged in z-direction on the xy plane, only available for
+  // the consistent splitting extruded operator
+  PlaneStatisticsData plane_data;
 
   // Whether the flow rate is computed with the dealii::MatrixFree-based MeanVelocityCalculator,
   // which is the case for all operators except the consistent splitting extruded one, which
@@ -110,6 +115,16 @@ public:
     else
       line_plot_calculator_statistics->setup(my_pp_data.line_plot_data,
                                              &pde_operator.get_constraint_u());
+
+    // statistics on the xy plane, averaged in z-direction
+    if(consistent_splitting_operator and
+       my_pp_data.plane_data.time_control_data_statistics.time_control_data.is_active)
+    {
+      plane_statistics_calculator.reset(new PlaneStatisticsCalculatorExtruded<dim, Number>(
+        pde_operator.get_dof_handler_u(), *pde_operator.get_mapping(), this->mpi_comm));
+      plane_statistics_calculator->setup(my_pp_data.plane_data,
+                                         *consistent_splitting_operator->momentum_operator);
+    }
   }
 
   bool
@@ -189,6 +204,35 @@ public:
     {
       line_plot_calculator_statistics->write_output(time);
     }
+
+    // plane statistics
+    if(plane_statistics_calculator)
+    {
+      if(plane_statistics_calculator->time_control_statistics.time_control.needs_evaluation(
+           time, time_step_number))
+      {
+        double const time_step_size = previous_time_plane >= 0.0 ? time - previous_time_plane : 0.0;
+        previous_time_plane         = time;
+        if(time_step_size > 0.0)
+          plane_statistics_calculator->evaluate(*consistent_splitting_operator->velocity_vector,
+                                                time,
+                                                time_step_size);
+      }
+    }
+  }
+
+  void
+  do_postprocessing_after_time_loop(double const time) final
+  {
+    // write the line statistics accumulated since the last preliminary
+    // output (nothing is written without samples, e.g. if the output was
+    // already written in the last time step)
+    line_plot_calculator_statistics->write_output(time);
+
+    // the plane statistics are accumulated over the whole run and only
+    // written here
+    if(plane_statistics_calculator)
+      plane_statistics_calculator->write_output(time);
   }
 
 private:
@@ -207,12 +251,16 @@ private:
   std::shared_ptr<LinePlotCalculatorStatisticsHomogeneous<dim, Number>>
     line_plot_calculator_statistics;
 
+  // statistics on the xy plane, averaged in z-direction
+  std::shared_ptr<PlaneStatisticsCalculatorExtruded<dim, Number>> plane_statistics_calculator;
+
   const OperatorConsistentSplittingExtruded<dim, Number> * consistent_splitting_operator;
 
   mutable bool                               clear_files;
   mutable std::vector<std::array<double, 3>> accumulated_flow_rate_results;
 
-  mutable double previous_time = -1.0;
+  mutable double previous_time       = -1.0;
+  mutable double previous_time_plane = -1.0;
 
   Number
   compute_velocity_integral()

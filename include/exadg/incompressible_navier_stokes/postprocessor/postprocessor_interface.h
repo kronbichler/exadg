@@ -86,6 +86,17 @@ public:
                     VectorType const &     pressure,
                     double const           time             = 0.0,
                     types::time_step const time_step_number = numbers::steady_timestep) = 0;
+
+  /*
+   * This function is called once after the time loop of an unsteady problem
+   * has finished, either because the end time has been reached or because of
+   * the wall time limit, with the time of the last time step. It allows to
+   * write results accumulated over the whole run. The default does nothing.
+   */
+  virtual void
+  do_postprocessing_after_time_loop(double const /*time*/)
+  {
+  }
 };
 
 } // namespace IncNS

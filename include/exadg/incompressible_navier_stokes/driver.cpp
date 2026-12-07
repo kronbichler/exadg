@@ -280,6 +280,8 @@ Driver<dim, Number>::solve() const
     {
       time_integrator->timeloop();
     }
+
+    postprocessor->do_postprocessing_after_time_loop(time_integrator->get_time());
   }
   else if(application->get_parameters().problem_type == ProblemType::Steady)
   {
