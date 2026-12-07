@@ -101,11 +101,15 @@ public:
                                                                *pde_operator.get_mapping(),
                                                                this->mpi_comm));
 
+    // the constraints are needed to evaluate the lifted dissipation (see
+    // LinePlotCalculatorStatisticsHomogeneous::setup_lifting())
     if(consistent_splitting_operator)
       line_plot_calculator_statistics->setup(my_pp_data.line_plot_data,
-                                             *consistent_splitting_operator->momentum_operator);
+                                             *consistent_splitting_operator->momentum_operator,
+                                             &pde_operator.get_constraint_u());
     else
-      line_plot_calculator_statistics->setup(my_pp_data.line_plot_data);
+      line_plot_calculator_statistics->setup(my_pp_data.line_plot_data,
+                                             &pde_operator.get_constraint_u());
   }
 
   bool
