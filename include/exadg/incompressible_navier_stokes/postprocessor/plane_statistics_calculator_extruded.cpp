@@ -430,68 +430,69 @@ PlaneStatisticsCalculatorExtruded<dim, Number>::evaluate(VectorType const & velo
     rt_operator->evaluate_field(velocity, cell_indices, values);
     AssertDimension(values.size(), n_points * n);
 
-    for(unsigned int qz = 0, q = 0; qz < n; ++qz)
-    {
-      VectorizedArrayType const weight = Number(time_step_size * weights_z[qz]) * h_z;
-      for(unsigned int qy = 0; qy < n; ++qy)
-        for(unsigned int qx = 0; qx < n; ++qx, ++q)
-        {
-          // derivatives with respect to the reference coordinates
-          dealii::Tensor<1, dim, VectorizedArrayType> du_dx, du_dy, du_dz;
-          for(unsigned int i = 0; i < n; ++i)
+    if constexpr(dim == 3)
+      for(unsigned int qz = 0, q = 0; qz < n; ++qz)
+      {
+        VectorizedArrayType const weight = Number(time_step_size * weights_z[qz]) * h_z;
+        for(unsigned int qy = 0; qy < n; ++qy)
+          for(unsigned int qx = 0; qx < n; ++qx, ++q)
           {
-            Number const dx = derivative_matrix[qx * n + i];
-            Number const dy = derivative_matrix[qy * n + i];
-            Number const dz = derivative_matrix[qz * n + i];
-            for(unsigned int c = 0; c < dim; ++c)
+            // derivatives with respect to the reference coordinates
+            dealii::Tensor<1, dim, VectorizedArrayType> du_dx, du_dy, du_dz;
+            for(unsigned int i = 0; i < n; ++i)
             {
-              du_dx[c] += dx * values[(qz * n + qy) * n + i][c];
-              du_dy[c] += dy * values[(qz * n + i) * n + qx][c];
-              du_dz[c] += dz * values[(i * n + qy) * n + qx][c];
+              Number const dx = derivative_matrix[qx * n + i];
+              Number const dy = derivative_matrix[qy * n + i];
+              Number const dz = derivative_matrix[qz * n + i];
+              for(unsigned int c = 0; c < dim; ++c)
+              {
+                du_dx[c] += dx * values[(qz * n + qy) * n + i][c];
+                du_dy[c] += dy * values[(qz * n + i) * n + qx][c];
+                du_dz[c] += dz * values[(i * n + qy) * n + qx][c];
+              }
             }
-          }
 
-          // velocity gradient grad[c][d] = du_c/dx_d in physical coordinates
-          unsigned int const          q2      = qy * n + qx;
-          VectorizedArrayType const * inv_jac = inverse_jacobians.data() + 4 * q2;
-          VectorizedArrayType         grad[3][3];
-          for(unsigned int c = 0; c < 3; ++c)
-          {
-            for(unsigned int d = 0; d < 2; ++d)
-              grad[c][d] = du_dx[c] * inv_jac[d] + du_dy[c] * inv_jac[2 + d];
-            grad[c][2] = du_dz[c] * inverse_h_z;
-          }
+            // velocity gradient grad[c][d] = du_c/dx_d in physical coordinates
+            unsigned int const          q2      = qy * n + qx;
+            VectorizedArrayType const * inv_jac = inverse_jacobians.data() + 4 * q2;
+            VectorizedArrayType         grad[3][3];
+            for(unsigned int c = 0; c < 3; ++c)
+            {
+              for(unsigned int d = 0; d < 2; ++d)
+                grad[c][d] = du_dx[c] * inv_jac[d] + du_dy[c] * inv_jac[2 + d];
+              grad[c][2] = du_dz[c] * inverse_h_z;
+            }
 
-          dealii::Tensor<1, dim, VectorizedArrayType> const & u = values[q];
-          for(unsigned int d = 0; d < 3; ++d)
-            point_values[d] = u[d];
-          for(unsigned int m = 0; m < 6; ++m)
-            point_values[offset_second + m] =
-              u[second_moment_index[m][0]] * u[second_moment_index[m][1]];
-          for(unsigned int m = 0; m < 10; ++m)
-            point_values[offset_third + m] = u[third_moment_index[m][0]] *
-                                             u[third_moment_index[m][1]] *
-                                             u[third_moment_index[m][2]];
-          VectorizedArrayType strain_squared = VectorizedArrayType();
-          for(unsigned int c = 0; c < 3; ++c)
+            dealii::Tensor<1, dim, VectorizedArrayType> const & u = values[q];
             for(unsigned int d = 0; d < 3; ++d)
-            {
-              point_values[offset_gradient + 3 * c + d] = grad[c][d];
-              VectorizedArrayType const s               = Number(0.5) * (grad[c][d] + grad[d][c]);
-              strain_squared += s * s;
-            }
-          point_values[offset_strain] = strain_squared;
+              point_values[d] = u[d];
+            for(unsigned int m = 0; m < 6; ++m)
+              point_values[offset_second + m] =
+                u[second_moment_index[m][0]] * u[second_moment_index[m][1]];
+            for(unsigned int m = 0; m < 10; ++m)
+              point_values[offset_third + m] = u[third_moment_index[m][0]] *
+                                               u[third_moment_index[m][1]] *
+                                               u[third_moment_index[m][2]];
+            VectorizedArrayType strain_squared = VectorizedArrayType();
+            for(unsigned int c = 0; c < 3; ++c)
+              for(unsigned int d = 0; d < 3; ++d)
+              {
+                point_values[offset_gradient + 3 * c + d] = grad[c][d];
+                VectorizedArrayType const s               = Number(0.5) * (grad[c][d] + grad[d][c]);
+                strain_squared += s * s;
+              }
+            point_values[offset_strain] = strain_squared;
 
-          for(unsigned int v = 0; v < n_lanes; ++v)
-            if(cell_to_column[ic][v].first != dealii::numbers::invalid_unsigned_int)
-            {
-              double * point_sums =
-                local_sums.data() + (columns[v] * n_points + q2) * n_values_per_point;
-              for(unsigned int k = 0; k < n_values_per_point; ++k)
-                point_sums[k] += weight[v] * point_values[k][v];
-            }
-        }
-    }
+            for(unsigned int v = 0; v < n_lanes; ++v)
+              if(cell_to_column[ic][v].first != dealii::numbers::invalid_unsigned_int)
+              {
+                double * point_sums =
+                  local_sums.data() + (columns[v] * n_points + q2) * n_values_per_point;
+                for(unsigned int k = 0; k < n_values_per_point; ++k)
+                  point_sums[k] += weight[v] * point_values[k][v];
+              }
+          }
+      }
   }
   velocity.zero_out_ghost_values();
 
