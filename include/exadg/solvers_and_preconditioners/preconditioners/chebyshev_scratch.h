@@ -27,6 +27,8 @@
 #include <deal.II/lac/diagonal_matrix.h>
 #include <deal.II/lac/la_parallel_vector.h>
 
+#include <exadg/solvers_and_preconditioners/preconditioners/scratch_matrix_vector_product.h>
+
 #include <algorithm>
 #include <bit>
 #include <cmath>

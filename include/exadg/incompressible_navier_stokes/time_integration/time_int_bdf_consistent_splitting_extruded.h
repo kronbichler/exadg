@@ -27,6 +27,7 @@
 
 // ExaDG
 #include <exadg/incompressible_navier_stokes/time_integration/time_int_bdf.h>
+#include <exadg/solvers_and_preconditioners/preconditioners/diagonal_preconditioner_bf16.h>
 
 #include <array>
 #include <limits>
@@ -261,12 +262,19 @@ private:
   std::shared_ptr<RTOperator::RaviartThomasOperator<dim, float>>        op_rt_float;
   std::shared_ptr<LaplaceOperator::LaplaceOperatorDG<dim, Number>>      laplace_op;
   std::shared_ptr<LaplaceOperator::PoissonPreconditionerMG<dim, float>> poisson_preconditioner;
-  VectorTypeFloat                                                       diagonal_mass;
+  // diagonals of the mass and Laplace parts of the momentum matrix, stored
+  // in BF16 format: they only enter the point-Jacobi preconditioners, which
+  // the rounding to at most 2^-8 relative perturbs by a negligible amount
+  dealii::AlignedVector<std::uint16_t> diagonal_mass_bf16;
+  dealii::AlignedVector<std::uint16_t> diagonal_laplace_bf16;
   // temporary vectors of the conjugate gradient solver for the momentum step
-  SeparateVectorMemory<VectorTypeFloat>   vector_memory_momentum;
-  VectorTypeFloat                         diagonal_laplace;
-  dealii::DiagonalMatrix<VectorTypeFloat> preconditioner_viscous;
-  VectorType                              solution_rt;
+  SeparateVectorMemory<VectorTypeFloat> vector_memory_momentum;
+  // Point-Jacobi preconditioner of the momentum step for CG, pointing to the
+  // inverse diagonal in BF16 format, stored in the Chebyshev solver if
+  // present and in 'momentum_diagonal_bf16' otherwise
+  DiagonalPreconditionerBF16           preconditioner_viscous;
+  dealii::AlignedVector<std::uint16_t> momentum_diagonal_bf16;
+  VectorType                           solution_rt;
 
   // Right-hand side and residual of the momentum step in double precision.
   // Its content is only needed from the right-hand side computation until
@@ -290,12 +298,33 @@ private:
   // factor between the analytical lower eigenvalue bound and the lower end
   // of the Chebyshev interval, adapted to a target failure rate
   double momentum_min_eigenvalue_factor;
+  // number of Chebyshev solves since the last one with evidence for a too
+  // narrow interval (solves replaced by CG because of the predicted cost
+  // count as solves without evidence), which speeds up the recovery of the
+  // factor after a burst of such evidence
+  unsigned int momentum_chebyshev_good_streak = 0;
   // exponential average and variance of the offset c in the Chebyshev
   // reduction model log(2/reduction) = degree * rate + c, separately for even
   // and odd polynomial degrees (index degree % 2)
   std::array<double, 2>     momentum_chebyshev_offset_mean;
   std::array<double, 2>     momentum_chebyshev_offset_variance;
   std::pair<double, double> momentum_eigenvalue_range_mass;
+
+  // Model of CG for the switch from Chebyshev to CG in the momentum step:
+  // exponential average of the observed CG rate log(r_start / r_end) /
+  // iterations, multiplied by sqrt(upper eigenvalue / analytical lower
+  // bound), so the prediction follows changes of the time step size (zero
+  // before the first CG solve)
+  double momentum_cg_scaled_rate = 0;
+  // cost of a CG iteration (per iteration + 1, to include the setup) over
+  // the cost of a Chebyshev iteration, from the times accumulated between
+  // the refresh steps (zero before the first estimate), and the
+  // accumulated times and iterations of Chebyshev and CG on this process
+  double                momentum_cg_cost_ratio    = 0;
+  std::array<double, 4> momentum_cost_accumulator = {};
+  // exponential average of the selected Chebyshev degree, for the cap of the
+  // degree
+  double momentum_chebyshev_average_degree = 0;
 
   // Fraction of Chebyshev solves of the momentum step that the adaptation
   // of the lower end of the interval aims at for solves that fail or show
@@ -338,6 +367,12 @@ private:
     // analytical lower bound of the eigenvalues, to compare with 'factor' of
     // the Chebyshev solves (zero if CG did too few iterations)
     double ritz_factor = 0;
+    // CG instead of Chebyshev because of the predicted cost, Chebyshev
+    // degree limited by the cap, and the predicted CG iterations (0: no
+    // prediction)
+    bool         switched     = false;
+    bool         capped       = false;
+    unsigned int predicted_cg = 0;
   };
   void
   record_momentum_solve(const MomentumSolveRecord & record);
@@ -358,6 +393,9 @@ private:
     double        time_refresh   = 0;
     unsigned int  n_ritz         = 0;
     double        sum_log_ritz   = 0;
+    unsigned int  n_switched = 0, n_capped = 0;
+    unsigned long sum_switched_cg = 0, sum_switched_predicted = 0;
+    double        time_switched = 0;
 
     void
     merge(const ChebyshevWindow & other);

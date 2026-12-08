@@ -62,6 +62,18 @@ struct SolverSettingsExtruded
   // right-hand side of the momentum step for the statistics
   unsigned int momentum_rhs_norm_interval = 16;
 
+  // With the Chebyshev solver for the momentum step: solve with CG instead
+  // of Chebyshev when the predicted cost of CG (iterations from the rate of
+  // previous CG solves, times the measured cost ratio of a CG and a
+  // Chebyshev iteration) is lower than the predicted Chebyshev cost
+  bool momentum_cg_switch = true;
+
+  // With the Chebyshev solver for the momentum step: limit the Chebyshev
+  // degree to this factor times the average selected degree (at least twice
+  // the predicted CG iterations), followed by the CG fallback if the target
+  // is missed; 0 disables the limit
+  double momentum_chebyshev_cap = 1.5;
+
   // interval of time steps between diagnostics of the initial guess of the
   // momentum step, 0 to disable
   unsigned int initial_guess_diagnostic_interval = 0;
@@ -249,6 +261,13 @@ struct SolverSettingsExtruded
                         momentum_rhs_norm_interval,
                         "Time steps between norms of the momentum right-hand side",
                         dealii::Patterns::Integer(1));
+      prm.add_parameter("MomentumCGSwitch",
+                        momentum_cg_switch,
+                        "Use CG instead of Chebyshev for the momentum step when cheaper");
+      prm.add_parameter("MomentumChebyshevCap",
+                        momentum_chebyshev_cap,
+                        "Limit of the Chebyshev degree relative to the average, 0 = off",
+                        dealii::Patterns::Double(0.));
       prm.add_parameter("InitialGuessDiagnosticInterval",
                         initial_guess_diagnostic_interval,
                         "Time steps between diagnostics of the momentum initial guess, 0 = off");
@@ -407,6 +426,8 @@ struct SolverSettingsExtruded
     line("Fused momentum rhs:", str(fused_momentum_rhs));
     line("Check fused momentum rhs:", str(check_fused_momentum_rhs));
     line("Momentum rhs norm interval:", str(momentum_rhs_norm_interval));
+    line("Momentum CG switch / Chebyshev cap:",
+         str(momentum_cg_switch) + " / " + str(momentum_chebyshev_cap));
     line("Initial guess diagnostic interval:", str(initial_guess_diagnostic_interval));
     line("MG cycle diagnostic interval:", str(mg_cycle_diagnostic_interval));
     line("MG barrier level (post-smoothing):", str(mg_barrier_level));

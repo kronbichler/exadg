@@ -413,12 +413,21 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::allocate_vectors()
 
   op_rt_float->set_penalty_parameters(pde_operator->get_viscous_kernel_data().IP_factor);
   op_rt_float->set_parameters(1.0, 0.0);
-  op_rt_float->compute_diagonal(diagonal_mass);
-
-  for(unsigned int i = 0; i < diagonal_mass.locally_owned_size(); ++i)
-    AssertThrow(diagonal_mass.local_element(i) > 1e-30, dealii::ExcInternalError());
-  op_rt_float->set_parameters(0.0, 1.0);
-  op_rt_float->compute_diagonal(diagonal_laplace);
+  {
+    // The diagonals are only kept in BF16 format, which halves the data read
+    // in each time step to form the inverse diagonal of the momentum matrix,
+    // see momentum_step(). Compared with the float values, the stored
+    // inverse diagonal then differs by one BF16 unit in some entries, which
+    // does not affect the convergence of the solvers measurably.
+    VectorTypeFloat diagonal;
+    op_rt_float->compute_diagonal(diagonal);
+    for(unsigned int i = 0; i < diagonal.locally_owned_size(); ++i)
+      AssertThrow(diagonal.local_element(i) > 1e-30, dealii::ExcInternalError());
+    round_to_bf16(diagonal, diagonal_mass_bf16);
+    op_rt_float->set_parameters(0.0, 1.0);
+    op_rt_float->compute_diagonal(diagonal);
+    round_to_bf16(diagonal, diagonal_laplace_bf16);
+  }
 
   // Solver for the mass matrix of the velocity used by the projections at restart, as the
   // operator does not set up its dealii::MatrixFree operators, see
@@ -432,8 +441,9 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::allocate_vectors()
 
     dealii::DiagonalMatrix<VectorType> preconditioner;
     preconditioner.get_vector().reinit(rhs_this, true);
-    for(unsigned int i = 0; i < diagonal_mass.locally_owned_size(); ++i)
-      preconditioner.get_vector().local_element(i) = 1. / diagonal_mass.local_element(i);
+    for(unsigned int i = 0; i < diagonal_mass_bf16.size(); ++i)
+      preconditioner.get_vector().local_element(i) =
+        1. / load_bf16_into_float<float>(diagonal_mass_bf16.data() + i);
 
     SolverData const &           solver_data = this->param.restart_data.solver_data;
     dealii::ReductionControl     control(solver_data.max_iter,
@@ -475,10 +485,11 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::allocate_vectors()
     // this scope
     dealii::DiagonalMatrix<VectorType> preconditioner_mass;
     preconditioner_mass.get_vector().reinit(rhs_rt, true);
-    const unsigned int local_size = diagonal_mass.locally_owned_size();
+    const unsigned int local_size = diagonal_mass_bf16.size();
     DEAL_II_OPENMP_SIMD_PRAGMA
     for(unsigned int i = 0; i < local_size; ++i)
-      preconditioner_mass.get_vector().local_element(i) = 1. / diagonal_mass.local_element(i);
+      preconditioner_mass.get_vector().local_element(i) =
+        1. / load_bf16_into_float<float>(diagonal_mass_bf16.data() + i);
 
     op_rt->set_parameters(1.0, 0.0);
     for(double & a : rhs_rt)
@@ -1248,10 +1259,6 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
      * III. compute high-precision residual, usually in FP64/double
      */
 
-    if(preconditioner_viscous.get_vector().get_partitioner().get() !=
-       diagonal_mass.get_partitioner().get())
-      preconditioner_viscous.get_vector().reinit(diagonal_mass, true);
-
     // This loop computes the residual vector in double precision as a
     // right-hand side for the actual CG solution and copies the vector to
     // single precision for the subsequent solution with CG. Note: we compute
@@ -1315,50 +1322,47 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
      * IV. Update point-Jacobi preconditioner entries with vectorized loop
      * (together with 'min' computation).
      */
-    const unsigned int owned_size         = solution_rt.locally_owned_size();
-    float              min_eig_estimate   = 0;
-    bool               has_float_diagonal = true;
+    const unsigned int owned_size       = solution_rt.locally_owned_size();
+    float              min_eig_estimate = 0;
     {
       constexpr unsigned int         n_lanes        = dealii::VectorizedArray<float>::size();
       const unsigned int             regular_size   = owned_size / n_lanes * n_lanes;
       dealii::VectorizedArray<float> min_eig_factor = std::numeric_limits<float>::max();
-      const float *diag_mass = diagonal_mass.begin(), *diag_lapl = diagonal_laplace.begin();
-      float *      diag_prec = preconditioner_viscous.get_vector().begin();
-      // Chebyshev reads the BF16 version of the diagonal only, so skip the
-      // float version (CG converts it below when needed)
-      if(momentum_solver_chebyshev != nullptr)
-      {
-        momentum_solver_chebyshev->data.preconditioner_bf16.resize_fast(owned_size);
-        has_float_diagonal = false;
-      }
-      std::uint16_t * diagonal_bf16 = momentum_solver_chebyshev != nullptr ?
-                                        momentum_solver_chebyshev->data.preconditioner_bf16.data() :
-                                        nullptr;
+      const std::uint16_t *          diag_mass      = diagonal_mass_bf16.data(),
+                          *diag_lapl                = diagonal_laplace_bf16.data();
+      AssertDimension(diagonal_mass_bf16.size(), owned_size);
+      // Both Chebyshev and CG read the inverse diagonal in BF16 format
+      // only, which is stored in the Chebyshev solver if present
+      dealii::AlignedVector<std::uint16_t> & diagonal_storage =
+        momentum_solver_chebyshev != nullptr ? momentum_solver_chebyshev->data.preconditioner_bf16 :
+                                               momentum_diagonal_bf16;
+      diagonal_storage.resize_fast(owned_size);
+      if(momentum_solver_chebyshev != nullptr && !momentum_diagonal_bf16.empty())
+        momentum_diagonal_bf16.clear();
+      std::uint16_t * diagonal_bf16 = diagonal_storage.data();
+      preconditioner_viscous.reinit(diagonal_bf16, owned_size);
       for(unsigned int i = 0; i < regular_size; i += n_lanes)
       {
-        dealii::VectorizedArray<float> diag_mass_i, diag_lapl_i;
-        diag_mass_i.load(diag_mass + i);
-        diag_lapl_i.load(diag_lapl + i);
+        const auto diag_mass_i =
+          load_bf16_into_float<dealii::VectorizedArray<float>>(diag_mass + i);
+        const auto diag_lapl_i =
+          load_bf16_into_float<dealii::VectorizedArray<float>>(diag_lapl + i);
         const dealii::VectorizedArray<float> diag_entry =
           1.0f / (float(factor_mass) * diag_mass_i + float(factor_lapl) * diag_lapl_i);
         min_eig_factor = std::min(factor_mass * diag_mass_i * diag_entry, min_eig_factor);
 
         // Create BF16 version of the inverse diagonal
-        if(!has_float_diagonal)
-          store_float_as_bf16(diag_entry, diagonal_bf16 + i);
-        else
-          diag_entry.store(diag_prec + i);
+        store_float_as_bf16(diag_entry, diagonal_bf16 + i);
       }
       for(unsigned int i = regular_size; i < owned_size; ++i)
       {
+        const float diag_mass_i = load_bf16_into_float<float>(diag_mass + i);
+        const float diag_lapl_i = load_bf16_into_float<float>(diag_lapl + i);
         const float diag_i =
-          1.0f / (float(factor_mass) * diag_mass[i] + float(factor_lapl) * diag_lapl[i]);
+          1.0f / (float(factor_mass) * diag_mass_i + float(factor_lapl) * diag_lapl_i);
         min_eig_factor[i - regular_size] =
-          std::min(float(factor_mass) * diag_mass[i] * diag_i, min_eig_factor[i - regular_size]);
-        if(!has_float_diagonal)
-          store_float_as_bf16(diag_i, diagonal_bf16 + i);
-        else
-          diag_prec[i] = diag_i;
+          std::min(float(factor_mass) * diag_mass_i * diag_i, min_eig_factor[i - regular_size]);
+        store_float_as_bf16(diag_i, diagonal_bf16 + i);
       }
       min_eig_estimate = min_eig_factor[0];
       for(unsigned int v = 1; v < n_lanes; ++v)
@@ -1367,7 +1371,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
       if(this->param.solver_data_momentum.linear_solver == LinearSolver::Chebyshev)
         min_eig_estimate =
           momentum_eigenvalue_range_mass.first *
-          dealii::Utilities::MPI::min(min_eig_estimate, diagonal_mass.get_mpi_communicator());
+          dealii::Utilities::MPI::min(min_eig_estimate, solution_rt.get_mpi_communicator());
     }
     const double t_residual = timer2.wall_time();
     if(use_fused_rhs)
@@ -1433,11 +1437,50 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
     constexpr double chebyshev_min_offset      = 0.;
     constexpr double chebyshev_max_offset      = 1.;
 
+    const auto adapt_lower_end = [&](const bool interval_too_narrow) {
+      // Adapt the lower end of the interval such that the rate of solves with
+      // evidence for a too narrow interval (see after the Chebyshev solve
+      // below) approaches the target rate: increase the factor
+      // slightly after every good solve, decrease it more strongly otherwise.
+      // A burst of failures (e.g. after a change of the time step size)
+      // decreases the factor by a large amount within a few steps, from
+      // where the slight increase would take hundreds of steps to recover.
+      // Therefore, the increase grows after 32 consecutive good solves by
+      // one more step every 4 solves, up to the size of a decrease (10
+      // times). With independent failures at the target rate, streaks of 32
+      // are rare, so the rate the factor settles at only grows from 10% to
+      // about 10.6%, while a decrease by a factor of 4 recovers in 73
+      // instead of 278 steps. The first failure resets the streak, which
+      // limits the overshoot. The upper limit avoids that the factor grows
+      // beyond the cap of the interval above, from where it would take many
+      // steps to come back.
+      if(interval_too_narrow)
+        momentum_chebyshev_good_streak = 0;
+      else
+        ++momentum_chebyshev_good_streak;
+      constexpr unsigned int recovery_streak  = 32;
+      double                 recovery_speedup = 1.;
+      if(momentum_chebyshev_good_streak > recovery_streak)
+        recovery_speedup = std::min(1. + (momentum_chebyshev_good_streak - recovery_streak) / 4.,
+                                    1. / chebyshev_target_failure_rate);
+      momentum_min_eigenvalue_factor =
+        std::clamp(momentum_min_eigenvalue_factor *
+                     std::exp(chebyshev_controller_gain *
+                              (interval_too_narrow ?
+                                 chebyshev_target_failure_rate - 1. :
+                                 recovery_speedup * chebyshev_target_failure_rate)),
+                   1.,
+                   std::max(1., 0.5 * momentum_sliding_max_eigenvalue / min_eig_estimate));
+    };
+
     double              chebyshev_rate   = 0;
     double              lower_eigenvalue = 0;
     double              solve_time       = 0;
     MomentumSolveRecord record;
     record.step = this->get_time_step_number();
+
+    // Chebyshev is not run if CG is predicted to be cheaper, see below
+    bool run_chebyshev = try_chebyshev_solver;
     if(try_chebyshev_solver)
     {
       // The lower end of the interval is the analytical lower bound of the
@@ -1480,21 +1523,85 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
       while(n_iterations < max_iter &&
             n_iterations * chebyshev_rate + offset[n_iterations % 2] < required_log_reduction)
         ++n_iterations;
-      momentum_solver_chebyshev->set_degree(n_iterations);
 
-      reached_residual =
-        momentum_solver_chebyshev->vmult_with_last_residual_norm(velocity_red.back(),
-                                                                 velocity_matvec.back());
-      const double elapsed_time = timer2.wall_time();
-      solve_time += elapsed_time;
-      stat_momentum_time_solve_chebyshev.add_sample(elapsed_time);
-      stat_momentum_iterations_cheby.add_sample(n_iterations);
-      record.degree             = n_iterations;
-      record.time_chebyshev     = elapsed_time;
+      // Prediction of the CG iterations for the required reduction from the
+      // rate of the previous CG solves. The rate of CG scales with
+      // 1/sqrt(kappa) like the one of Chebyshev, so it is stored relative to
+      // the analytical condition number upper / min_eig_estimate, which
+      // follows changes of the time step size immediately. As opposed to
+      // Chebyshev, CG adapts to the actual spectrum and is not affected by a
+      // too low lower end of the interval. If the predicted cost of CG,
+      // with the measured cost of a CG iteration relative to a Chebyshev
+      // iteration and the setup of CG counted as one iteration, is lower
+      // than the cost of Chebyshev, we solve with CG, which also refreshes
+      // the eigenvalue estimates in the phases where they are off.
+      const SolverSettingsExtruded & settings = this->param.solver_settings_extruded;
+      if(momentum_cg_scaled_rate > 0 && min_eig_estimate > 0)
+      {
+        const double cg_rate =
+          momentum_cg_scaled_rate / std::sqrt(upper_eigenvalue / min_eig_estimate);
+        record.predicted_cg = static_cast<unsigned int>(
+          std::clamp(std::ceil(std::log(1. / requested_reduction) / cg_rate), 1., max_iter));
+      }
+      const unsigned int selected_degree = n_iterations;
+      if(settings.momentum_cg_switch && record.predicted_cg > 0 && momentum_cg_cost_ratio > 0 &&
+         n_iterations > momentum_cg_cost_ratio * (record.predicted_cg + 1))
+      {
+        run_chebyshev   = false;
+        record.switched = true;
+        n_iterations    = 0;
+
+
+        // Chebyshev is predicted to be much slower than CG, i.e., the
+        // interval is much wider than the spectrum seen by CG, typically
+        // because the lower end was decreased by a burst of failures before.
+        // Count the solve as a good one in the adaptation of the lower end,
+        // which otherwise only runs after Chebyshev solves and would stay at
+        // the wide interval while CG is used. A larger increase than for a
+        // good Chebyshev solve would let the factor drift upwards in a cycle
+        // of switches and failures, so the target rate also governs here.
+        adapt_lower_end(false);
+      }
+      // Otherwise, limit the degree to a multiple of the average selected
+      // degree (but at least twice the predicted CG iterations), and let the
+      // CG fallback below finish the solve if the target is missed.
+      else if(settings.momentum_chebyshev_cap > 0 && momentum_chebyshev_average_degree > 0)
+      {
+        const unsigned int cap =
+          std::max(static_cast<unsigned int>(std::ceil(settings.momentum_chebyshev_cap *
+                                                       momentum_chebyshev_average_degree)),
+                   std::max(2u, 2 * record.predicted_cg));
+        if(n_iterations > cap)
+        {
+          n_iterations  = cap;
+          record.capped = true;
+        }
+      }
+      momentum_chebyshev_average_degree =
+        momentum_chebyshev_average_degree > 0 ?
+          0.99 * momentum_chebyshev_average_degree + 0.01 * selected_degree :
+          selected_degree;
       record.required_reduction = 1. / target_reduction;
-      timer2.restart();
+
+      if(run_chebyshev)
+      {
+        momentum_solver_chebyshev->set_degree(n_iterations);
+
+        reached_residual =
+          momentum_solver_chebyshev->vmult_with_last_residual_norm(velocity_red.back(),
+                                                                   velocity_matvec.back());
+        const double elapsed_time = timer2.wall_time();
+        solve_time += elapsed_time;
+        stat_momentum_time_solve_chebyshev.add_sample(elapsed_time);
+        stat_momentum_iterations_cheby.add_sample(n_iterations);
+        record.degree         = n_iterations;
+        record.time_chebyshev = elapsed_time;
+        momentum_cost_accumulator[0] += elapsed_time;
+        momentum_cost_accumulator[1] += n_iterations;
+        timer2.restart();
+      }
     }
-    else
+    if(!run_chebyshev)
       velocity_red.back() = 0.f;
 
     // As a fall-back in case the Chebyshev residual does not meet the
@@ -1505,15 +1612,14 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
     // one where the residual can be gathered cheaply.
     const double chebyshev_failure_factor = 2.5;
     const bool   need_cg_solver =
-      !try_chebyshev_solver ||
-      reached_residual > chebyshev_failure_factor * absolute_residual_target;
+      !run_chebyshev || reached_residual > chebyshev_failure_factor * absolute_residual_target;
 
     // If Chebyshev did not reduce the residual at all, the upper end of the
     // interval is probably too small and the iteration diverges, so we
     // switch to CG in the next time step to get a new estimate.
-    const bool chebyshev_diverged = try_chebyshev_solver && !(reached_residual < initial_residual);
+    const bool chebyshev_diverged = run_chebyshev && !(reached_residual < initial_residual);
 
-    if(try_chebyshev_solver)
+    if(run_chebyshev)
     {
       // Observed offset of the reduction model. The returned residual is the
       // one before the last iteration, i.e., after n_iterations - 1 steps.
@@ -1529,8 +1635,10 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
       // slowly than the rate of the interval suggests. Such solves count as
       // evidence for a too high lower end of the interval like failures, and
       // they are not used for the offset, because otherwise the offset would
-      // absorb a too narrow interval by more iterations.
-      const bool interval_too_narrow = need_cg_solver || !(observed_offset >= chebyshev_min_offset);
+      // absorb a too narrow interval by more iterations. A fallback after a
+      // degree limited by the cap is no such evidence.
+      const bool interval_too_narrow =
+        (need_cg_solver && !record.capped) || !(observed_offset >= chebyshev_min_offset);
 
       record.offset   = observed_offset;
       record.narrow   = interval_too_narrow;
@@ -1542,17 +1650,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
           std::numeric_limits<double>::infinity();
       record.accepted = !need_cg_solver && record.surplus < 0;
 
-      // Adapt the lower end of the interval such that the rate of solves with
-      // the above evidence approaches the target rate: increase the factor
-      // slightly after every good solve, decrease it more strongly otherwise.
-      // The upper limit avoids that the factor grows beyond the cap of the
-      // interval above, from where it would take many steps to come back.
-      momentum_min_eigenvalue_factor =
-        std::clamp(momentum_min_eigenvalue_factor *
-                     std::exp(chebyshev_controller_gain *
-                              (chebyshev_target_failure_rate - (interval_too_narrow ? 1. : 0.))),
-                   1.,
-                   std::max(1., 0.5 * momentum_sliding_max_eigenvalue / min_eig_estimate));
+      adapt_lower_end(interval_too_narrow);
 
       if(observed_offset >= chebyshev_min_offset)
       {
@@ -1575,12 +1673,12 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
       // iterations. With a good initial guess, the regular tolerance is
       // often met after a few iterations only, so these solves also reduce
       // the residual by at least 'chebyshev_refresh_min_reduction'. The
-      // fallback after a failed Chebyshev solve uses the regular tolerance.
+      // fallback after a failed Chebyshev solve and the solves in place of
+      // Chebyshev because of the predicted cost use the regular tolerance.
       const bool cg_for_eigenvalues =
-        this->param.solver_data_momentum.linear_solver == LinearSolver::Chebyshev &&
-        !try_chebyshev_solver;
+        this->param.solver_data_momentum.linear_solver == LinearSolver::Chebyshev && !run_chebyshev;
       const double cg_tolerance =
-        cg_for_eigenvalues ?
+        cg_for_eigenvalues && !record.switched ?
           std::min(absolute_residual_target, chebyshev_refresh_min_reduction * initial_residual) :
           absolute_residual_target;
       dealii::SolverControl control(this->param.solver_data_momentum.max_iter, cg_tolerance);
@@ -1588,16 +1686,6 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
       double                            min_eig = 0.0, max_eig = 0.0;
       dealii::SolverCG<VectorTypeFloat> solver_cg(control, vector_memory_momentum);
 
-      // In case we did not store the float version of the diagonal but just
-      // the BF16 truncation for Chebyshev, we need to extract the right
-      // vector here for compatibility with SolverCG.
-      if(!has_float_diagonal)
-      {
-        DEAL_II_OPENMP_SIMD_PRAGMA
-        for(unsigned int i = 0; i < owned_size; ++i)
-          preconditioner_viscous.get_vector().local_element(i) = load_bf16_into_float<float>(
-            momentum_solver_chebyshev->data.preconditioner_bf16.data() + i);
-      }
       if(this->param.solver_data_momentum.linear_solver == LinearSolver::Chebyshev)
         solver_cg.connect_eigenvalues_slot(
           [&min_eig, &max_eig](const std::vector<double> & eigval) {
@@ -1612,12 +1700,28 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
                       velocity_red.back(),
                       velocity_matvec.back(),
                       preconditioner_viscous);
-      if(try_chebyshev_solver)
+      if(run_chebyshev)
         stat_momentum_iterations_cg_help.add_sample(control.last_step());
       else
         stat_momentum_iterations_cg.add_sample(control.last_step());
       n_iterations += control.last_step();
       reached_residual = control.last_value();
+
+      // Update the rate of CG for the prediction above from the solves
+      // without Chebyshev before (whose residual is not spread over the
+      // spectrum), relative to the analytical condition number with the
+      // upper eigenvalue estimate used in the prediction.
+      if(cg_for_eigenvalues && control.last_step() >= 3 && control.last_value() > 0. &&
+         control.initial_value() > control.last_value() && min_eig_estimate > 0 &&
+         momentum_sliding_max_eigenvalue > 0)
+      {
+        const double scaled_rate = std::log(control.initial_value() / control.last_value()) /
+                                   control.last_step() *
+                                   std::sqrt(momentum_sliding_max_eigenvalue / min_eig_estimate);
+        momentum_cg_scaled_rate = momentum_cg_scaled_rate > 0 ?
+                                    0.7 * momentum_cg_scaled_rate + 0.3 * scaled_rate :
+                                    scaled_rate;
+      }
 
       // Prepare the Chebyshev solver for the other cases in case this is not
       // the cleanup part; we only accept the upper eigenvalue bound for
@@ -1641,7 +1745,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
         // eigenvalue bound for the mass matrix is a lower bound to the
         // maximal eigenvalue. This setting avoids some failures in Chebyshev
         // when CG only does a small number of iterations.
-        if(not try_chebyshev_solver)
+        if(not run_chebyshev)
         {
           const double limited_max_eigenvalue =
             std::max(momentum_eigenvalue_range_mass.second, 1.1 * max_eig);
@@ -1693,13 +1797,45 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
       stat_momentum_time_solve_cg.add_sample(elapsed_time);
       record.cg_iterations = control.last_step();
       record.time_cg       = elapsed_time;
+      if(this->get_time_step_number() > 10)
+      {
+        momentum_cost_accumulator[2] += elapsed_time;
+        momentum_cost_accumulator[3] += control.last_step() + 1;
+      }
       if(cg_for_eigenvalues && control.last_step() >= min_eigenvalue_iterations && min_eig > 0. &&
          min_eig_estimate > 0.)
         record.ritz_factor = min_eig / min_eig_estimate;
       timer2.restart();
     }
     if(this->param.solver_data_momentum.linear_solver == LinearSolver::Chebyshev)
+    {
       record_momentum_solve(record);
+
+      // Update the cost of a CG iteration relative to a Chebyshev iteration
+      // in the refresh steps, which are the same on all processes, from the
+      // maximum over the processes of the accumulated times, such that all
+      // processes take the same decision in the switch above.
+      if(this->get_time_step_number() > 10 &&
+         this->get_time_step_number() % chebyshev_refresh_interval == 0)
+      {
+        std::array<double, 2> times = {
+          {momentum_cost_accumulator[0], momentum_cost_accumulator[2]}};
+        MPI_Allreduce(MPI_IN_PLACE,
+                      times.data(),
+                      times.size(),
+                      MPI_DOUBLE,
+                      MPI_MAX,
+                      solution_rt.get_mpi_communicator());
+        if(momentum_cost_accumulator[1] > 0 && momentum_cost_accumulator[3] > 0)
+        {
+          const double ratio =
+            (times[1] / momentum_cost_accumulator[3]) / (times[0] / momentum_cost_accumulator[1]);
+          momentum_cg_cost_ratio =
+            momentum_cg_cost_ratio > 0 ? 0.5 * momentum_cg_cost_ratio + 0.5 * ratio : ratio;
+          momentum_cost_accumulator = {};
+        }
+      }
+    }
 
     /*
      * VI. Add computed solution update to the high-precision vector to
@@ -1790,7 +1926,8 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
       this->pcout << std::endl
                   << "Solve viscous step (" << (used_extrapolation ? "extrapolation" : "projection")
                   << " reduced residual from " << extrapolate_accuracy.first << " to "
-                  << initial_residual << " solve " << (need_cg_solver ? "CG" : "Ch") << " to "
+                  << initial_residual << " solve "
+                  << (record.switched ? "CG-sw" : (need_cg_solver ? "CG" : "Ch")) << " to "
                   << reached_residual;
       if(std::isfinite(solver_error_share))
         this->pcout << ", solver error share " << std::setprecision(3) << solver_error_share;
@@ -2527,6 +2664,11 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::ChebyshevWindow::merge(
   time_refresh += other.time_refresh;
   n_ritz += other.n_ritz;
   sum_log_ritz += other.sum_log_ritz;
+  n_switched += other.n_switched;
+  n_capped += other.n_capped;
+  sum_switched_cg += other.sum_switched_cg;
+  sum_switched_predicted += other.sum_switched_predicted;
+  time_switched += other.time_switched;
 }
 
 
@@ -2570,6 +2712,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::record_momentum_solve(
     window.n_fallback += record.fallback;
     window.n_diverged += record.diverged;
     window.n_narrow += record.narrow;
+    window.n_capped += record.capped;
     window.sum_degree += record.degree;
     window.sum_surplus += surplus;
     if(!record.fallback && surplus >= 1.)
@@ -2598,6 +2741,14 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::record_momentum_solve(
 
     stat_chebyshev_reduction_after[chebyshev_previous_missed].add_sample(record.required_reduction);
     chebyshev_previous_missed = record.accepted;
+  }
+  else if(record.switched)
+  {
+    ++window.n_switched;
+    window.sum_switched_cg += record.cg_iterations;
+    window.sum_switched_predicted += record.predicted_cg;
+    window.time_switched += record.time_cg;
+    chebyshev_previous_missed = false;
   }
   else if(record.cg_iterations > 0)
   {
@@ -2804,7 +2955,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::print_chebyshev_statistics()
   ChebyshevWindow total;
   for(const ChebyshevWindow & window : chebyshev_windows)
     total.merge(window);
-  if(total.n_solves == 0)
+  if(total.n_solves + total.n_switched == 0)
     return;
 
   const auto percent = [](const double part, const double whole) {
@@ -2820,6 +2971,8 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::print_chebyshev_statistics()
   const std::ios::fmtflags flags(out.flags());
   const std::streamsize    precision = out.precision();
   out << std::fixed << std::setprecision(1);
+  const double total_time =
+    total.time_chebyshev + total.time_fallback + total.time_refresh + total.time_switched;
 
   out << "  Chebyshev solver of momentum step: " << total.n_solves << " solves, " << total.n_refresh
       << " CG-only solves (start, every " << chebyshev_refresh_interval
@@ -2834,17 +2987,22 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::print_chebyshev_statistics()
   out << "    iterations: Chebyshev " << total.sum_degree << " (estimated surplus "
       << percent(total.sum_wasted, total.sum_degree) << "%), CG after fallback "
       << total.sum_fallback_cg << ", CG only " << total.sum_refresh_cg << std::endl;
+  out << "    CG instead of Chebyshev by predicted cost: " << total.n_switched << " solves ("
+      << percent(total.n_switched, total.n_solves + total.n_switched) << "%), iterations "
+      << total.sum_switched_cg << " (predicted " << total.sum_switched_predicted
+      << "); Chebyshev degree capped: " << total.n_capped << " solves ("
+      << percent(total.n_capped, total.n_solves) << "%)" << std::endl;
+  out << "    model at end: CG rate x sqrt(kappa) " << std::setprecision(3)
+      << momentum_cg_scaled_rate << ", cost CG / Chebyshev iteration " << momentum_cg_cost_ratio
+      << ", average degree " << momentum_chebyshev_average_degree << std::endl;
   out << "    time per iteration [ms]: Chebyshev " << std::setprecision(3)
       << ms_per_iteration(total.time_chebyshev, total.sum_degree) << ", CG after fallback "
       << ms_per_iteration(total.time_fallback, total.sum_fallback_cg) << ", CG only "
-      << ms_per_iteration(total.time_refresh, total.sum_refresh_cg) << std::setprecision(1)
-      << "; share of momentum solve time: fallbacks "
-      << percent(total.time_fallback,
-                 total.time_chebyshev + total.time_fallback + total.time_refresh)
-      << "%, CG only "
-      << percent(total.time_refresh,
-                 total.time_chebyshev + total.time_fallback + total.time_refresh)
-      << "%" << std::endl;
+      << ms_per_iteration(total.time_refresh, total.sum_refresh_cg) << ", CG by predicted cost "
+      << ms_per_iteration(total.time_switched, total.sum_switched_cg) << std::setprecision(1)
+      << "; share of momentum solve time: fallbacks " << percent(total.time_fallback, total_time)
+      << "%, CG only " << percent(total.time_refresh, total_time) << "%, CG by predicted cost "
+      << percent(total.time_switched, total_time) << "%" << std::endl;
   out << std::setprecision(3);
   for(unsigned int p = 0; p < 2; ++p)
     if(stat_chebyshev_offset[p].get_n_samples() > 0)
@@ -2880,7 +3038,7 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::print_chebyshev_statistics()
   out << std::endl;
 
   out << "    time steps      solves  degree  fallb%  narrow%  surplus  kappa  factor    Ritz  "
-      << "CG-only  ms/it" << std::endl;
+      << "CG-only  ms/it  CG-sw%  capped%" << std::endl;
   for(const ChebyshevWindow & w : chebyshev_windows)
   {
     std::ostringstream steps;
@@ -2906,7 +3064,8 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::print_chebyshev_statistics()
     else
       out << "-";
     out << std::setw(7) << std::setprecision(2) << ms_per_iteration(w.time_chebyshev, w.sum_degree)
-        << std::setprecision(1) << std::endl;
+        << std::setprecision(1) << std::setw(8) << percent(w.n_switched, w.n_solves + w.n_switched)
+        << std::setw(9) << percent(w.n_capped, w.n_solves) << std::endl;
   }
   out.flags(flags);
   out.precision(precision);
