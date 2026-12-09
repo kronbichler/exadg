@@ -1445,22 +1445,31 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
       // A burst of failures (e.g. after a change of the time step size)
       // decreases the factor by a large amount within a few steps, from
       // where the slight increase would take hundreds of steps to recover.
-      // Therefore, the increase grows after 32 consecutive good solves by
-      // one more step every 4 solves, up to the size of a decrease (10
-      // times). With independent failures at the target rate, streaks of 32
-      // are rare, so the rate the factor settles at only grows from 10% to
-      // about 10.6%, while a decrease by a factor of 4 recovers in 73
-      // instead of 278 steps. The first failure resets the streak, which
-      // limits the overshoot. The upper limit avoids that the factor grows
-      // beyond the cap of the interval above, from where it would take many
-      // steps to come back.
+      // Therefore, while the factor is below 0.8 times its slow average over
+      // about 1024 solves (the mean over the solves so far at the start, so
+      // the average follows the factor after a restart), the increase grows
+      // after 32 consecutive good
+      // solves by one more step every 4 solves, up to the size of a decrease
+      // (10 times). Near the average, the plain increase applies, so the
+      // factor settles at the target rate also when the failures come in
+      // bursts, e.g. with phases of the flow: a faster increase in every
+      // long streak would overshoot into the next burst and raise the rate
+      // to about 19% (observed on 9216 processes). A decrease by a factor of
+      // 4 recovers to 90% in about 110 instead of 270 steps. The upper limit
+      // avoids that the factor grows beyond the cap of the interval above,
+      // from where it would take many steps to come back.
       if(interval_too_narrow)
         momentum_chebyshev_good_streak = 0;
       else
         ++momentum_chebyshev_good_streak;
-      constexpr unsigned int recovery_streak  = 32;
-      double                 recovery_speedup = 1.;
-      if(momentum_chebyshev_good_streak > recovery_streak)
+      if(momentum_factor_n_updates == 0)
+        momentum_factor_log_average = std::log(momentum_min_eigenvalue_factor);
+      constexpr unsigned int recovery_streak    = 32;
+      constexpr double       recovery_threshold = 0.8;
+      double                 recovery_speedup   = 1.;
+      if(momentum_chebyshev_good_streak > recovery_streak &&
+         std::log(momentum_min_eigenvalue_factor) <
+           momentum_factor_log_average + std::log(recovery_threshold))
         recovery_speedup = std::min(1. + (momentum_chebyshev_good_streak - recovery_streak) / 4.,
                                     1. / chebyshev_target_failure_rate);
       momentum_min_eigenvalue_factor =
@@ -1471,6 +1480,10 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::momentum_step()
                                  recovery_speedup * chebyshev_target_failure_rate)),
                    1.,
                    std::max(1., 0.5 * momentum_sliding_max_eigenvalue / min_eig_estimate));
+      momentum_factor_n_updates = std::min(momentum_factor_n_updates + 1, 1024u);
+      momentum_factor_log_average +=
+        (std::log(momentum_min_eigenvalue_factor) - momentum_factor_log_average) /
+        momentum_factor_n_updates;
     };
 
     double              chebyshev_rate   = 0;

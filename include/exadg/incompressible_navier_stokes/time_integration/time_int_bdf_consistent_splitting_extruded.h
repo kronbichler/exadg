@@ -303,6 +303,12 @@ private:
   // count as solves without evidence), which speeds up the recovery of the
   // factor after a burst of such evidence
   unsigned int momentum_chebyshev_good_streak = 0;
+  // slow average of the logarithm of 'momentum_min_eigenvalue_factor' (the
+  // mean over the first 1024 updates, then an exponential average with
+  // weight 1/1024), the reference level for the faster recovery of the
+  // factor after a collapse, and the number of updates
+  double       momentum_factor_log_average = 0;
+  unsigned int momentum_factor_n_updates   = 0;
   // exponential average and variance of the offset c in the Chebyshev
   // reduction model log(2/reduction) = degree * rate + c, separately for even
   // and odd polynomial degrees (index degree % 2)
