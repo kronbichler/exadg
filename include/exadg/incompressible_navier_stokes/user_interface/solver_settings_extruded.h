@@ -241,6 +241,12 @@ struct SolverSettingsExtruded
   // transfers (for testing on a single machine), 0 for the actual nodes
   unsigned int transfer_ranks_per_node = 0;
 
+  // print statistics of coarse-level partitions aligned with the next finer
+  // level (injection of the ownership, balanced within the node) at setup,
+  // without changing the partitions (applications with nested coarse
+  // triangulations only)
+  bool coarse_partition_dry_run = false;
+
   void
   add_parameters(dealii::ParameterHandler & prm,
                  const std::string &        subsection_name = "SolverSettingsExtruded")
@@ -406,6 +412,9 @@ struct SolverSettingsExtruded
                         transfer_ranks_per_node,
                         "Emulated processes per node for the transfers and the shared-memory "
                         "exchange of the FE levels, 0 = actual nodes");
+      prm.add_parameter("CoarsePartitionDryRun",
+                        coarse_partition_dry_run,
+                        "Print statistics of coarse partitions aligned with the finer level");
     }
     prm.leave_subsection();
   }
@@ -465,6 +474,7 @@ struct SolverSettingsExtruded
     line("Transfer shared memory / barrier / ranks:",
          str(transfer_shared_memory) + " / " + str(transfer_profile_barrier) + " / " +
            str(transfer_ranks_per_node));
+    line("Coarse partition dry run:", str(coarse_partition_dry_run));
   }
 };
 
