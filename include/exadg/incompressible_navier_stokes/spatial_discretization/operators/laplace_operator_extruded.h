@@ -1095,6 +1095,55 @@ public:
       std::cout << std::endl;
   }
 
+  // Print the collected timings of the phases of the products with the
+  // patch layout (block steps of the Chebyshev smoother and plain products
+  // together), see PatchLayoutFE::Phase. Must be called on all
+  // processes of the communicator of the DoFHandler.
+  void
+  print_patch_timings(const std::string & label) const
+  {
+    const MPI_Comm comm    = dof_handler->get_mpi_communicator();
+    const double   n_calls = Utilities::MPI::max(patch->get_phase_calls(), comm);
+    if(n_calls == 0)
+      return;
+    const double count       = std::max(1., patch->get_phase_calls());
+    const auto & phase_times = patch->get_phase_times();
+    double       total       = 0;
+    for(const double t : phase_times)
+      total += t;
+    const double total_time =
+      Utilities::MPI::sum(total / count, comm) / Utilities::MPI::n_mpi_processes(comm);
+    if(Utilities::MPI::this_mpi_process(comm) == 0)
+      std::cout << std::defaultfloat << std::setprecision(3)
+                << "Collected timings for FE Laplace operator <"
+                << (std::is_same_v<Number, double> ? "double" : "float") << "> " << label
+                << " (patch layout), degree " << matrix_free.get_shape_info().data[0].fe_degree
+                << ", " << dof_handler->n_dofs() << " DoFs, products in "
+                << static_cast<unsigned long>(n_calls)
+                << " evaluations [t_total=" << total_time * n_calls << "s]" << std::endl;
+    using Patch = std::remove_reference_t<decltype(*patch)>;
+    Helper::print_time(phase_times[Patch::phase_source_reads] / count,
+                       "Source reads (ghost exchange)",
+                       comm,
+                       total_time);
+    Helper::print_time(phase_times[Patch::phase_loop] / count, "Patch loop", comm, total_time);
+    Helper::print_time_per_node(phase_times[Patch::phase_loop] / count,
+                                "Patch loop, node avg",
+                                comm,
+                                total_time);
+    Helper::print_time(phase_times[Patch::phase_compress] / count,
+                       "Compress (incl. wait)",
+                       comm,
+                       total_time);
+    Helper::print_time(phase_times[Patch::phase_deferred_blocks] / count,
+                       "Deferred blocks + finish",
+                       comm,
+                       total_time);
+    Helper::print_time(total / count, "Total product", comm, total_time);
+    if(Utilities::MPI::this_mpi_process(comm) == 0)
+      std::cout << std::endl;
+  }
+
   // Print the collected timings of the phases of vmult_scratch(), which is
   // used by the Chebyshev smoother, and of the plain vmult(). Must be called
   // on all processes of the communicator of the DoFHandler.
@@ -1102,7 +1151,10 @@ public:
   print_timings(const std::string & label) const
   {
     if(patch)
+    {
+      print_patch_timings(label);
       return;
+    }
     const MPI_Comm comm      = dof_handler->get_mpi_communicator();
     const double   n_scratch = Utilities::MPI::max(timings[t_scratch_count], comm);
     const double   n_vmult   = Utilities::MPI::max(timings[t_vmult_count], comm);

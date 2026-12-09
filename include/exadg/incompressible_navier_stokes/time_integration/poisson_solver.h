@@ -2964,18 +2964,18 @@ private:
     // of the cycle, the time after each phase relative to the barrier
     const bool sample_skew =
       settings.mg_skew_interval > 0 && count_times % settings.mg_skew_interval == 0;
-    double skew_start = 0;
+    dealii::Timer timer;
     if(sample_skew)
     {
       const int ierr = MPI_Barrier(solution.get_mpi_communicator());
       AssertThrowMPI(ierr);
-      skew_start = MPI_Wtime();
+      timer.restart();
       skew_times.emplace_back();
     }
     const auto mark = [&](const unsigned int level, const char * phase) {
       if(!sample_skew)
         return;
-      skew_times.back().push_back(MPI_Wtime() - skew_start);
+      skew_times.back().push_back(timer.wall_time());
       if(skew_times.size() == 1)
         skew_events.push_back(std::make_pair(level, std::string(phase)));
     };

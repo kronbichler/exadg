@@ -24,6 +24,7 @@
 #include <deal.II/base/index_set.h>
 #include <deal.II/base/mpi.h>
 #include <deal.II/base/partitioner.h>
+#include <deal.II/base/timer.h>
 #include <deal.II/dofs/dof_handler.h>
 #include <deal.II/grid/grid_tools.h>
 #include <deal.II/lac/affine_constraints.h>
@@ -741,6 +742,27 @@ public:
                 << std::endl;
   }
 
+  // Accumulated wall times of the phases of the block step and the plain
+  // product, see 'Phase', and the number of calls
+  enum Phase
+  {
+    phase_source_reads,
+    phase_loop,
+    phase_compress,
+    phase_deferred_blocks,
+    n_phases
+  };
+  const std::array<double, n_phases> &
+  get_phase_times() const
+  {
+    return phase_times;
+  }
+  double
+  get_phase_calls() const
+  {
+    return phase_calls;
+  }
+
 private:
   struct Batch
   {
@@ -1135,8 +1157,12 @@ private:
   void
   do_vmult(VectorType & dst, const VectorType & src) const
   {
-    const bool src_had_ghosts = src.has_ghost_elements();
-    const bool direct         = start_source_reads(src);
+    dealii::Timer timer;
+    const bool    src_had_ghosts = src.has_ghost_elements();
+    const bool    direct         = start_source_reads(src);
+    phase_times[phase_source_reads] += timer.wall_time();
+    timer.restart();
+
     // a ghost range filled by the vector's own update_ghost_values()
     if(dst.has_ghost_elements())
       dst.zero_out_ghost_values();
@@ -1166,9 +1192,15 @@ private:
           write_fast<k, rt>(values, targets);
       });
     }
+    phase_times[phase_loop] += timer.wall_time();
+    timer.restart();
     compress_add(dst);
+    phase_times[phase_compress] += timer.wall_time();
+    timer.restart();
     if(!src_had_ghosts)
       finish_source_reads(direct, src);
+    phase_times[phase_deferred_blocks] += timer.wall_time();
+    phase_calls += 1;
   }
 
   template<int k, typename AfterLoop>
@@ -1183,9 +1215,12 @@ private:
     // which keeps the blocks in the ring buffer for about two sheets of
     // batches; the ghost update is finished before the loop and the
     // compress started after it
+    dealii::Timer timer;
     const bool    src_had_ghosts = src.has_ghost_elements();
     const bool    direct         = start_source_reads(src);
-    constexpr int n_nodes        = Utilities::pow(k + 1, dim);
+    phase_times[phase_source_reads] += timer.wall_time();
+    timer.restart();
+    constexpr int n_nodes = Utilities::pow(k + 1, dim);
     VA            values[n_nodes];
     Number *      acc    = accumulation.begin();
     Number *      ring_p = ring.data();
@@ -1215,7 +1250,11 @@ private:
         update_block<k>(t, ring_p + batches[t].acc[0], after_loop, rhs, target, factor);
       }
     }
+    phase_times[phase_loop] += timer.wall_time();
+    timer.restart();
     compress_add(accumulation);
+    phase_times[phase_compress] += timer.wall_time();
+    timer.restart();
     // the blocks stored by their own batch need no zeroing for the next step
     for(const unsigned int t : deferred_blocks)
     {
@@ -1226,6 +1265,8 @@ private:
     }
     if(!src_had_ghosts)
       finish_source_reads(direct, src);
+    phase_times[phase_deferred_blocks] += timer.wall_time();
+    phase_calls += 1;
   }
 
   template<int k, typename AfterLoop>
@@ -1383,7 +1424,10 @@ private:
   std::vector<unsigned int>     deferred_blocks;
   unsigned int                  n_ring_blocks = 0;
   mutable AlignedVector<Number> ring;
-  mutable VectorType            accumulation;
+
+  mutable std::array<double, n_phases> phase_times = {};
+  mutable double                       phase_calls = 0;
+  mutable VectorType                   accumulation;
 
   // surrogate of the block-Jacobi preconditioner: 1D eigendecompositions for
   // h = 1 (shared by x and z, four cases in y: bottom row with upper
