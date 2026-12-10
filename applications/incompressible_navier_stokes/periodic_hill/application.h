@@ -23,6 +23,7 @@
 #define APPLICATIONS_INCOMPRESSIBLE_NAVIER_STOKES_TEST_CASES_PERIODIC_HILL_H_
 
 // ExaDG
+#include <exadg/grid/nested_repartitioning.h>
 #include <exadg/utilities/create_directories.h>
 
 // periodic hill application
@@ -1112,6 +1113,19 @@ private:
       mapping3->initialize(*tria3, mapping_function_fine);
       grid.coarse_triangulations.push_back(tria3);
       grid.coarse_mappings.push_back(mapping3);
+
+      // statistics of partitions of the coarse levels aligned with the next
+      // finer level, without changing the partitions
+      if(this->param.solver_settings_extruded.coarse_partition_dry_run)
+      {
+        // the degree of the pressure FE levels, transferred in float
+        unsigned int const degree_p = this->param.get_degree_p(this->param.degree_u);
+        GridUtilities::NestedRepartitioning::print_dry_run<dim>(
+          *grid.triangulation,
+          {tria2.get(), tria3.get()},
+          this->param.solver_settings_extruded.transfer_ranks_per_node,
+          dealii::Utilities::fixed_power<dim>(degree_p + 1) * sizeof(float));
+      }
     }
 
     // mappings
