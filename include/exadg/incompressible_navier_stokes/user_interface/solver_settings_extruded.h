@@ -247,6 +247,15 @@ struct SolverSettingsExtruded
   // triangulations only)
   bool coarse_partition_dry_run = false;
 
+  // partition of the nested coarse triangulations of the anisotropic
+  // transfers (applications with nested coarse triangulations only):
+  // - P4est: the space-filling curve of each triangulation
+  // - Injection: each cell owned by the owner of its first child on the next
+  //   finer level, such that the transfers move no data between processes
+  // - InjectionNodeBalance: Injection, balanced between the processes of
+  //   each node, such that the transfers move no data between nodes
+  std::string coarse_partitioning = "P4est";
+
   void
   add_parameters(dealii::ParameterHandler & prm,
                  const std::string &        subsection_name = "SolverSettingsExtruded")
@@ -415,6 +424,11 @@ struct SolverSettingsExtruded
       prm.add_parameter("CoarsePartitionDryRun",
                         coarse_partition_dry_run,
                         "Print statistics of coarse partitions aligned with the finer level");
+      prm.add_parameter("CoarsePartitioning",
+                        coarse_partitioning,
+                        "Partition of the nested coarse triangulations: space-filling curve, "
+                        "owner of the first child, or the latter balanced within the node",
+                        dealii::Patterns::Selection("P4est|Injection|InjectionNodeBalance"));
     }
     prm.leave_subsection();
   }
@@ -475,6 +489,7 @@ struct SolverSettingsExtruded
          str(transfer_shared_memory) + " / " + str(transfer_profile_barrier) + " / " +
            str(transfer_ranks_per_node));
     line("Coarse partition dry run:", str(coarse_partition_dry_run));
+    line("Coarse partitioning:", coarse_partitioning);
   }
 };
 

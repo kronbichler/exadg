@@ -1126,6 +1126,56 @@ private:
           this->param.solver_settings_extruded.transfer_ranks_per_node,
           dealii::Utilities::fixed_power<dim>(degree_p + 1) * sizeof(float));
       }
+
+      // Repartition the two coarse triangulations such that each cell is
+      // owned by the (planned) owner of its first child on the next finer
+      // level, optionally balanced within the node, which keeps the data of
+      // the anisotropic transfers on the process or node. p4est cannot
+      // represent these partitions, so the triangulations are recreated as
+      // parallel::fullydistributed::Triangulation. The coarser one keeps its
+      // source for the coarsening sequence of the multigrid hierarchy.
+      std::string const & partitioning = this->param.solver_settings_extruded.coarse_partitioning;
+      if(partitioning != "P4est")
+      {
+        namespace NR = GridUtilities::NestedRepartitioning;
+        NR::NodeLayout const             nodes(this->mpi_comm,
+                                   this->param.solver_settings_extruded.transfer_ranks_per_node);
+        std::vector<NR::Partition> const partitions =
+          NR::compute_partitions<dim>(*grid.triangulation,
+                                      {tria2.get(), tria3.get()},
+                                      nodes,
+                                      partitioning == "InjectionNodeBalance");
+
+        const auto add_periodicity = [](dealii::Triangulation<dim> & tria) {
+          std::vector<
+            dealii::GridTools::PeriodicFacePair<typename dealii::Triangulation<dim>::cell_iterator>>
+            pairs;
+          dealii::GridTools::collect_periodic_faces(tria, 0 + 10, 1 + 10, 0, pairs);
+          if(dim == 3)
+            dealii::GridTools::collect_periodic_faces(tria, 2 + 10, 3 + 10, 2, pairs);
+          tria.add_periodicity(pairs);
+        };
+        unsigned int const index3 = grid.coarse_triangulations.size() - 1;
+        for(unsigned int i = 0; i < 2; ++i)
+        {
+          std::shared_ptr<dealii::Triangulation<dim> const> const source =
+            i == 0 ? std::shared_ptr<dealii::Triangulation<dim> const>(tria2) :
+                     std::shared_ptr<dealii::Triangulation<dim> const>(tria3);
+          auto const tria = NR::create_triangulation<dim>(source,
+                                                          partitions[i],
+                                                          add_periodicity,
+                                                          i == 1 /* keep source */);
+          auto       mapping_new =
+            std::make_shared<dealii::MappingQCache<dim>>(this->param.mapping_degree);
+          mapping_new->initialize(*tria, mapping_function_fine);
+          grid.coarse_triangulations[index3 - 1 + i] = tria;
+          grid.coarse_mappings[index3 - 1 + i]       = mapping_new;
+        }
+        if(dealii::Utilities::MPI::this_mpi_process(this->mpi_comm) == 0)
+          std::cout << std::endl
+                    << "Coarse triangulations of the anisotropic transfers repartitioned: "
+                    << partitioning << std::endl;
+      }
     }
 
     // mappings

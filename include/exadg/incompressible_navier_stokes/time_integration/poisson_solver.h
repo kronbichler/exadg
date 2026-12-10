@@ -49,6 +49,7 @@
 #include <random>
 #include <set>
 
+#include <exadg/grid/nested_repartitioning.h>
 #include <exadg/incompressible_navier_stokes/spatial_discretization/operators/laplace_operator_extruded.h>
 #include <exadg/incompressible_navier_stokes/user_interface/solver_settings_extruded.h>
 #include <exadg/operators/constraints.h>
@@ -1919,6 +1920,38 @@ public:
     reinit_smoothers_and_dg(mapping_fine, dof_handler, ip_factor, cell_vectorization_category);
   }
 
+  // The geometric coarsening sequence below the coarsest of the given
+  // triangulations (or of the fine one if none are given). deal.II derives
+  // it only from a parallel::distributed::Triangulation, so for a coarsest
+  // triangulation repartitioned as parallel::fullydistributed::Triangulation
+  // the sequence is derived from its source, whose finest level is replaced
+  // by the repartitioned triangulation; the transfer between the two
+  // finest levels of the sequence then handles the different partitions.
+  static std::vector<std::shared_ptr<const Triangulation<dim>>>
+  create_coarsening_sequence(
+    const std::vector<std::shared_ptr<const Triangulation<dim>>> & coarser_triangulations,
+    const Triangulation<dim> &                                     fine_triangulation)
+  {
+    using RepartitionedTriangulation =
+      ExaDG::GridUtilities::NestedRepartitioning::RepartitionedTriangulation<dim>;
+    if(coarser_triangulations.empty())
+      return MGTransferGlobalCoarseningTools::create_geometric_coarsening_sequence(
+        fine_triangulation);
+    const auto repartitioned =
+      dynamic_cast<const RepartitionedTriangulation *>(coarser_triangulations.back().get());
+    if(repartitioned == nullptr)
+      return MGTransferGlobalCoarseningTools::create_geometric_coarsening_sequence(
+        *coarser_triangulations.back());
+    AssertThrow(repartitioned->get_source() != nullptr,
+                ExcMessage("The coarsest repartitioned triangulation must keep its source"));
+    auto sequence = MGTransferGlobalCoarseningTools::create_geometric_coarsening_sequence(
+      *repartitioned->get_source());
+    AssertThrow(sequence.back()->n_global_levels() == repartitioned->n_global_levels(),
+                ExcMessage("Repartitioned triangulation and source differ in the levels"));
+    sequence.back() = coarser_triangulations.back();
+    return sequence;
+  }
+
   PoissonPreconditionerMG(
     const dealii::Mapping<dim> &                                   mapping_fine,
     const dealii::DoFHandler<dim> &                                dof_handler,
@@ -1932,14 +1965,7 @@ public:
     const bool                                                     dg_block_jacobi = false,
     const ExaDG::IncNS::SolverSettingsExtruded &                   settings        = {})
     : coarse_triangulations(
-        dealii::
-          MGTransferGlobalCoarseningTools::create_geometric_coarsening_sequence(coarser_triangulations
-                                                                                      .size() > 0 ?
-                                                                                  *coarser_triangulations
-                                                                                     .back() :
-                                                                                  dof_handler
-                                                                                    .get_triangulation() /*,
-dealii::RepartitioningPolicyTools::MinimalGranularityPolicy<dim>(64)*/)),
+        create_coarsening_sequence(coarser_triangulations, dof_handler.get_triangulation())),
       fe_hierarchy(create_fe_hierarchy(dof_handler.get_fe())),
       min_level(0),
       max_level(coarser_triangulations.size() + dof_handler.get_triangulation().n_global_levels() -

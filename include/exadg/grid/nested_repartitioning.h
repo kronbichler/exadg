@@ -25,14 +25,17 @@
 // deal.II
 #include <deal.II/base/mpi.h>
 #include <deal.II/base/mpi_remote_point_evaluation.h>
+#include <deal.II/distributed/fully_distributed_tria.h>
 #include <deal.II/fe/mapping_q1.h>
 #include <deal.II/grid/tria.h>
+#include <deal.II/grid/tria_description.h>
 #include <deal.II/lac/la_parallel_vector.h>
 
 // C/C++
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -563,6 +566,99 @@ print_dry_run(dealii::Triangulation<dim> const &                      fine,
     }
     finer = &coarser;
   }
+}
+
+
+/**
+ * Compute the planned partitions of the chain of triangulations
+ * @p fine -> @p trias[0] -> @p trias[1] -> ... (from fine to coarse): each
+ * cell is owned by the planned owner of its first child on the next finer
+ * level (the actual owner on @p fine), balanced within each node if
+ * @p balance_within_node is set. The result holds one partition per entry of
+ * @p trias, in the layout of the actual (source) partition of the respective
+ * triangulation.
+ */
+template<int dim>
+std::vector<Partition>
+compute_partitions(dealii::Triangulation<dim> const &                      fine,
+                   std::vector<dealii::Triangulation<dim> const *> const & trias,
+                   NodeLayout const &                                      nodes,
+                   bool const                                              balance_within_node)
+{
+  std::vector<Partition> partitions;
+  partitions.reserve(trias.size());
+  dealii::Triangulation<dim> const * finer = &fine;
+  for(dealii::Triangulation<dim> const * coarser : trias)
+  {
+    std::vector<dealii::types::global_cell_index> const cells =
+      find_coarser_cells(*finer, *coarser);
+    Children const children =
+      collect_children(*finer, partitions.empty() ? nullptr : &partitions.back(), cells, *coarser);
+    Partition injected = inject(*coarser, children);
+    partitions.push_back(balance_within_node ? balance_in_node(*coarser, injected, nodes) :
+                                               std::move(injected));
+    finer = coarser;
+  }
+  return partitions;
+}
+
+/**
+ * A parallel::fullydistributed::Triangulation created from a source
+ * triangulation with a prescribed partition, see create_triangulation().
+ * Optionally keeps the source alive, e.g. to derive the coarsening sequence
+ * of a multigrid hierarchy from it, which deal.II only supports for
+ * parallel::distributed::Triangulation, see
+ * MGTransferGlobalCoarseningTools::create_geometric_coarsening_sequence().
+ */
+template<int dim>
+class RepartitionedTriangulation : public dealii::parallel::fullydistributed::Triangulation<dim>
+{
+public:
+  RepartitionedTriangulation(MPI_Comm const                                    comm,
+                             std::shared_ptr<dealii::Triangulation<dim> const> source)
+    : dealii::parallel::fullydistributed::Triangulation<dim>(comm), source(std::move(source))
+  {
+  }
+
+  /**
+   * The source triangulation if kept, otherwise nullptr.
+   */
+  std::shared_ptr<dealii::Triangulation<dim> const> const &
+  get_source() const
+  {
+    return source;
+  }
+
+private:
+  std::shared_ptr<dealii::Triangulation<dim> const> source;
+};
+
+/**
+ * Create a parallel::fullydistributed::Triangulation with the cells of
+ * @p source owned according to @p partition (in the layout of the global
+ * active cell indices of @p source), with the manifolds of @p source and the
+ * periodicity added by @p add_periodicity (called after the creation, may be
+ * empty). With @p keep_source, the result keeps @p source alive, see
+ * RepartitionedTriangulation.
+ */
+template<int dim>
+std::shared_ptr<RepartitionedTriangulation<dim>>
+create_triangulation(std::shared_ptr<dealii::Triangulation<dim> const> const & source,
+                     Partition const &                                         partition,
+                     std::function<void(dealii::Triangulation<dim> &)> const & add_periodicity,
+                     bool const                                                keep_source)
+{
+  auto tria = std::make_shared<RepartitionedTriangulation<dim>>(source->get_mpi_communicator(),
+                                                                keep_source ? source : nullptr);
+  for(dealii::types::manifold_id const id : source->get_manifold_ids())
+    if(id != dealii::numbers::flat_manifold_id)
+      tria->set_manifold(id, source->get_manifold(id));
+  tria->create_triangulation(
+    dealii::TriangulationDescription::Utilities::create_description_from_triangulation(
+      *source, partition.owner));
+  if(add_periodicity)
+    add_periodicity(*tria);
+  return tria;
 }
 
 } // namespace NestedRepartitioning
