@@ -27,6 +27,7 @@
 #include <deal.II/base/mpi_remote_point_evaluation.h>
 #include <deal.II/distributed/fully_distributed_tria.h>
 #include <deal.II/fe/mapping_q1.h>
+#include <deal.II/grid/grid_tools.h>
 #include <deal.II/grid/tria.h>
 #include <deal.II/grid/tria_description.h>
 #include <deal.II/lac/la_parallel_vector.h>
@@ -40,6 +41,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -106,6 +108,47 @@ struct NodeLayout
     std::sort(ids.begin(), ids.end());
     n_nodes       = std::unique(ids.begin(), ids.end()) - ids.begin();
     ranks_in_node = dealii::Utilities::MPI::all_gather(comm_node, my_rank);
+
+    // the ranks of each node in ascending order, nodes ordered by their id
+    std::map<unsigned int, unsigned int> index_of_id;
+    for(unsigned int i = 0; i < n_nodes; ++i)
+      index_of_id[ids[i]] = i;
+    ranks_of_node.resize(n_nodes);
+    node_index_of_rank.resize(node_of_rank.size());
+    index_in_node.resize(node_of_rank.size());
+    for(unsigned int r = 0; r < node_of_rank.size(); ++r)
+    {
+      unsigned int const node = index_of_id[node_of_rank[r]];
+      node_index_of_rank[r]   = node;
+      index_in_node[r]        = ranks_of_node[node].size();
+      ranks_of_node[node].push_back(r);
+    }
+  }
+
+  /**
+   * The ranks per node, assuming the same number on all nodes.
+   */
+  unsigned int
+  ranks_per_node() const
+  {
+    return std::max<unsigned int>(1, node_of_rank.size() / n_nodes);
+  }
+
+  /**
+   * The leader of the group of @p rank when every @p stride-th rank is
+   * active: with a stride up to the ranks per node, the first of each
+   * @p stride consecutive ranks of the node, which keeps the groups within
+   * the nodes; with larger strides, the first rank of the first node of each
+   * group of stride / ranks_per_node() consecutive nodes.
+   */
+  unsigned int
+  leader(unsigned int const rank, unsigned int const stride) const
+  {
+    unsigned int const node = node_index_of_rank[rank];
+    if(stride <= ranks_of_node[node].size())
+      return ranks_of_node[node][index_in_node[rank] / stride * stride];
+    unsigned int const nodes_per_group = std::max<unsigned int>(1, stride / ranks_per_node());
+    return ranks_of_node[std::min(node / nodes_per_group * nodes_per_group, n_nodes - 1)][0];
   }
 
   ~NodeLayout()
@@ -122,6 +165,10 @@ struct NodeLayout
   std::vector<unsigned int> node_of_rank;
   std::vector<unsigned int> ranks_in_node;
   unsigned int              n_nodes = 0;
+
+  std::vector<std::vector<unsigned int>> ranks_of_node;
+  std::vector<unsigned int>              node_index_of_rank;
+  std::vector<unsigned int>              index_in_node;
 };
 
 namespace internal
@@ -574,17 +621,22 @@ print_dry_run(dealii::Triangulation<dim> const &                      fine,
  * @p fine -> @p trias[0] -> @p trias[1] -> ... (from fine to coarse): each
  * cell is owned by the planned owner of its first child on the next finer
  * level (the actual owner on @p fine), balanced within each node if
- * @p balance_within_node is set. The result holds one partition per entry of
- * @p trias, in the layout of the actual (source) partition of the respective
- * triangulation.
+ * @p balance_within_node is set. With @p strides (one per entry of
+ * @p trias), the owner is replaced by its group leader, see
+ * NodeLayout::leader(), such that only every stride-th rank owns cells. The
+ * result holds one partition per entry of @p trias, in the layout of the
+ * actual (source) partition of the respective triangulation.
  */
 template<int dim>
 std::vector<Partition>
 compute_partitions(dealii::Triangulation<dim> const &                      fine,
                    std::vector<dealii::Triangulation<dim> const *> const & trias,
                    NodeLayout const &                                      nodes,
-                   bool const                                              balance_within_node)
+                   bool const                                              balance_within_node,
+                   std::vector<unsigned int> const &                       strides = {})
 {
+  AssertThrow(strides.empty() || strides.size() == trias.size(),
+              dealii::ExcMessage("Need one stride per triangulation"));
   std::vector<Partition> partitions;
   partitions.reserve(trias.size());
   dealii::Triangulation<dim> const * finer = &fine;
@@ -595,11 +647,97 @@ compute_partitions(dealii::Triangulation<dim> const &                      fine,
     Children const children =
       collect_children(*finer, partitions.empty() ? nullptr : &partitions.back(), cells, *coarser);
     Partition injected = inject(*coarser, children);
+    if(!strides.empty())
+      for(unsigned int i = 0; i < injected.owner.locally_owned_size(); ++i)
+        injected.owner.local_element(i) =
+          nodes.leader(static_cast<unsigned int>(injected.owner.local_element(i)),
+                       strides[partitions.size()]);
     partitions.push_back(balance_within_node ? balance_in_node(*coarser, injected, nodes) :
                                                std::move(injected));
     finer = coarser;
   }
   return partitions;
+}
+
+/**
+ * The stride of active ranks (see NodeLayout::leader()) for a sequence of
+ * levels with @p n_dofs unknowns, from fine to coarse: the smallest stride
+ * with at least @p min_dofs_per_rank unknowns per active rank, such that each
+ * stride is a multiple of the one of the next finer level by at most
+ * @p max_fan_in, i.e., a leader receives from at most this many ranks. The
+ * strides are divisors of the ranks per node, which keeps all nodes active,
+ * and then the ranks per node times divisors of the number of nodes.
+ */
+inline std::vector<unsigned int>
+compute_rank_strides(std::vector<double> const & n_dofs,
+                     unsigned int const          n_ranks,
+                     NodeLayout const &          nodes,
+                     double const                min_dofs_per_rank,
+                     unsigned int const          max_fan_in)
+{
+  unsigned int const        rpn = nodes.ranks_per_node();
+  std::vector<unsigned int> allowed;
+  for(unsigned int d = 1; d <= rpn; ++d)
+    if(rpn % d == 0)
+      allowed.push_back(d);
+  for(unsigned int g = 2; g <= nodes.n_nodes; ++g)
+    if(nodes.n_nodes % g == 0)
+      allowed.push_back(rpn * g);
+
+  std::vector<unsigned int> strides;
+  unsigned int              stride = 1;
+  for(double const dofs : n_dofs)
+  {
+    auto const dofs_per_rank = [&](unsigned int const s) { return dofs / ((n_ranks + s - 1) / s); };
+    if(dofs_per_rank(stride) < min_dofs_per_rank)
+    {
+      unsigned int best = stride;
+      for(unsigned int const candidate : allowed)
+        if(candidate > stride && candidate % stride == 0 &&
+           candidate <= static_cast<std::uint64_t>(max_fan_in) * stride)
+        {
+          best = candidate;
+          if(dofs_per_rank(candidate) >= min_dofs_per_rank)
+            break;
+        }
+      stride = best;
+    }
+    strides.push_back(stride);
+  }
+  return strides;
+}
+
+/**
+ * Add the periodicity of @p source to @p target, a triangulation of the same
+ * coarse mesh: the pairs of boundary ids and the direction of the periodic
+ * faces of the coarse cells of @p source.
+ */
+template<int dim>
+void
+copy_periodicity(dealii::Triangulation<dim> const & source, dealii::Triangulation<dim> & target)
+{
+  std::vector<unsigned int> local;
+  for(auto const & [face, neighbor] : source.get_periodic_face_map())
+    if(face.first->level() == 0 && face.second % 2 == 0)
+      for(unsigned int const v :
+          {static_cast<unsigned int>(face.first->face(face.second)->boundary_id()),
+           static_cast<unsigned int>(
+             neighbor.first.first->face(neighbor.first.second)->boundary_id()),
+           face.second / 2})
+        local.push_back(v);
+  std::set<std::array<unsigned int, 3>> triples;
+  for(auto const & list : dealii::Utilities::MPI::all_gather(source.get_mpi_communicator(), local))
+    for(unsigned int i = 0; i + 2 < list.size(); i += 3)
+      triples.insert({{list[i], list[i + 1], list[i + 2]}});
+
+  std::vector<
+    dealii::GridTools::PeriodicFacePair<typename dealii::Triangulation<dim>::cell_iterator>>
+    pairs;
+  for(auto const & [b1, b2, direction] : triples)
+    dealii::GridTools::collect_periodic_faces(
+      target, dealii::types::boundary_id(b1), dealii::types::boundary_id(b2), direction, pairs);
+  if(!pairs.empty())
+    target.add_periodicity(pairs);
 }
 
 /**
@@ -637,8 +775,8 @@ private:
  * Create a parallel::fullydistributed::Triangulation with the cells of
  * @p source owned according to @p partition (in the layout of the global
  * active cell indices of @p source), with the manifolds of @p source and the
- * periodicity added by @p add_periodicity (called after the creation, may be
- * empty). With @p keep_source, the result keeps @p source alive, see
+ * periodicity added by @p add_periodicity (called after the creation; if
+ * empty, the periodicity of @p source is copied). With @p keep_source, the result keeps @p source alive, see
  * RepartitionedTriangulation.
  */
 template<int dim>
@@ -658,6 +796,8 @@ create_triangulation(std::shared_ptr<dealii::Triangulation<dim> const> const & s
       *source, partition.owner));
   if(add_periodicity)
     add_periodicity(*tria);
+  else
+    copy_periodicity(*source, *tria);
   return tria;
 }
 

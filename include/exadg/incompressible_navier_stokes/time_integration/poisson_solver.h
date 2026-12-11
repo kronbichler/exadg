@@ -48,6 +48,7 @@
 #include <map>
 #include <random>
 #include <set>
+#include <sstream>
 
 #include <exadg/grid/nested_repartitioning.h>
 #include <exadg/incompressible_navier_stokes/spatial_discretization/operators/laplace_operator_extruded.h>
@@ -1989,15 +1990,6 @@ public:
                                                     settings.fe_block_hanging_correction);
       mg_matrices[level].set_shared_memory(settings.fe_shared_memory,
                                            settings.transfer_ranks_per_node);
-      // without the constrained DoFs on the levels without the transfer of
-      // deal.II below or above, see transfer kinds in the level loop below
-      const auto dealii_transfer = [&](const unsigned int fine_level) {
-        return fine_level > 0 &&
-               fine_level <= max_level - coarser_triangulations.size() - fe_hierarchy.max_level();
-      };
-      mg_matrices[level].set_eliminate_constraints(
-        settings.fe_eliminate_constraints && level > 0 && !dealii_transfer(level) &&
-        (level == max_level || !dealii_transfer(level + 1)));
     }
     mg_smoother.resize(min_level, max_level);
     mg_transfers.resize(min_level, max_level);
@@ -2019,6 +2011,42 @@ public:
         // and its destructor is called somewhere else
       });
 
+    // the triangulation of each level: the levels of the coarsening sequence,
+    // the polynomial levels on the coarsest of the given triangulations (or
+    // the fine one), and the levels of the given triangulations
+    const unsigned int n_h_levels  = coarser_triangulations.empty() ?
+                                       coarse_triangulations.size() :
+                                       coarser_triangulations.back()->n_global_levels();
+    const unsigned int top_p_level = max_level - n_final_geometric_levels;
+    level_triangulations.resize(max_level + 1);
+    level_mappings.resize(max_level + 1);
+    for(unsigned int level = min_level; level <= max_level; ++level)
+      level_triangulations[level] =
+        level < n_h_levels ?
+          coarse_triangulations[level] :
+          (level <= top_p_level ?
+             coarse_triangulations[coarse_triangulations.size() - 1 - n_final_geometric_levels] :
+             coarse_triangulations[level - fe_hierarchy.max_level()]);
+    reduce_ranks_on_coarse_levels(n_h_levels, top_p_level, mapping_function);
+
+    // the transfer from each level to the next coarser one: 0 = deal.II
+    // (geometric, or polynomial between different partitions), 1 =
+    // polynomial on the same triangulation, 2 = anisotropic
+    transfer_kinds.assign(max_level + 1, 0);
+    for(unsigned int level = 1; level <= max_level; ++level)
+      transfer_kinds[level] =
+        level <= top_p_level - fe_hierarchy.max_level() ?
+          0 :
+          (level <= top_p_level ?
+             (level_triangulations[level] == level_triangulations[level - 1] ? 1 : 0) :
+             2);
+    // without the constrained DoFs on the levels without the transfer of
+    // deal.II below or above
+    for(unsigned int level = min_level; level <= max_level; ++level)
+      mg_matrices[level].set_eliminate_constraints(
+        settings.fe_eliminate_constraints && level > 0 && transfer_kinds[level] != 0 &&
+        (level == max_level || transfer_kinds[level + 1] != 0));
+
     // initialize levels
     for(unsigned int level = min_level; level <= max_level; level++)
     {
@@ -2027,34 +2055,31 @@ public:
       dealii::MappingQ1<dim>            mapping_q1;
       dealii::MappingQCache<dim>        mapping_q1_cache(1);
       const dealii::Mapping<dim> *      mapping = nullptr;
-      if(level < (coarser_triangulations.empty() ?
-                    coarse_triangulations.size() :
-                    coarser_triangulations.back()->n_global_levels()))
+      dof_h.reinit(*level_triangulations[level]);
+      if(level < n_h_levels)
       {
-        dof_h.reinit(*coarse_triangulations[level]);
         dof_h.distribute_dofs(*fe_hierarchy[0]);
         if(mapping_function)
         {
-          mapping_q1_cache.initialize(dof_h.get_triangulation(), mapping_function);
+          mapping_q1_cache.initialize(dof_h.get_triangulation(),
+                                      vertex_mapping_function(mapping_function));
           mapping = &mapping_q1_cache;
         }
         else
           mapping = &mapping_q1;
       }
-      else if(level <= max_level - n_final_geometric_levels)
+      else if(level <= top_p_level)
       {
-        dof_h.reinit(
-          *coarse_triangulations[coarse_triangulations.size() - 1 - n_final_geometric_levels]);
-        dof_h.distribute_dofs(
-          *fe_hierarchy[level - coarse_triangulations.size() + 1 + n_final_geometric_levels]);
-        if(n_final_geometric_levels > 0)
+        dof_h.distribute_dofs(*fe_hierarchy[level - n_h_levels + 1]);
+        if(level_mappings[level])
+          mapping = level_mappings[level].get();
+        else if(n_final_geometric_levels > 0)
           mapping = coarser_mappings.back().get();
         else
           mapping = &mapping_fine;
       }
       else
       {
-        dof_h.reinit(*coarse_triangulations[level - fe_hierarchy.max_level()]);
         dof_h.distribute_dofs(*fe_hierarchy.back());
         if(level == max_level)
           mapping = &mapping_fine;
@@ -2093,9 +2118,7 @@ public:
       // transfers, unless the transfer below is the one of deal.II
       {
         const auto transfer_kind = [&](const unsigned int fine_level) {
-          return fine_level <= max_level - n_final_geometric_levels - fe_hierarchy.max_level() ?
-                   0 :
-                   (fine_level <= max_level - n_final_geometric_levels ? 1 : 2);
+          return transfer_kinds[fine_level];
         };
         bool allowed = level > 0 && transfer_kind(level) != 0;
         for(unsigned int l = level + 1; l <= max_level; ++l)
@@ -2106,7 +2129,7 @@ public:
       // initialize transfer operator
       if(level > 0)
       {
-        if(level <= max_level - n_final_geometric_levels - fe_hierarchy.max_level())
+        if(transfer_kinds[level] == 0)
         {
           auto transfer = std::make_unique<dealii::MGTwoLevelTransfer<dim, VectorType>>();
           transfer->reinit(dof_h,
@@ -2119,14 +2142,14 @@ public:
 
           mg_transfers[level - 1] = std::move(transfer);
         }
-        else if(level <= max_level - n_final_geometric_levels)
+        else if(transfer_kinds[level] == 1)
         {
           auto transfer =
             std::make_unique<MGTwoLevelTransferFromOperator<dim, Number>>(mg_matrices[level],
                                                                           mg_matrices[level - 1]);
           mg_transfers[level - 1] = std::move(transfer);
         }
-        else if(level > max_level - n_final_geometric_levels)
+        else
         {
           auto transfer = std::make_unique<MGTwoLevelTransferAnisotropicNested<dim, Number>>(
             mg_matrices[level],
@@ -2183,6 +2206,159 @@ public:
     }
 
     reinit_smoothers_and_dg(mapping_fine, dof_handler, ip_factor, cell_vectorization_category);
+  }
+
+  // The vertex positions given by 'mapping_function' for the linear
+  // MappingQCache of a level, except on artificial cells, whose geometry is
+  // never used and may be outside the domain of the mapping function (the
+  // placeholder cell of a parallel::fullydistributed::Triangulation on a rank
+  // without cells)
+  static std::function<
+    std::vector<dealii::Point<dim>>(typename dealii::Triangulation<dim>::cell_iterator const &)>
+  vertex_mapping_function(const std::function<std::vector<dealii::Point<dim>>(
+                            typename dealii::Triangulation<dim>::cell_iterator const)> & function)
+  {
+    return [function](typename dealii::Triangulation<dim>::cell_iterator const & cell) {
+      if(cell->is_active() && cell->is_artificial())
+      {
+        std::vector<dealii::Point<dim>> points(cell->n_vertices());
+        for(unsigned int v = 0; v < cell->n_vertices(); ++v)
+          points[v] = cell->vertex(v);
+        return points;
+      }
+      return function(cell);
+    };
+  }
+
+  // Run the levels from 'top_p_level' (the finest polynomial level on the
+  // coarsest triangulation of the anisotropic transfers) downwards on every
+  // stride-th rank, see SolverSettingsExtruded::coarse_min_dofs_per_rank:
+  // the cells of a level are owned by the group leader of the owner of their
+  // first child on the next finer level, which concentrates the data within
+  // the nodes as long as the stride does not exceed the ranks per node. The
+  // levels get parallel::fullydistributed::Triangulation objects created from
+  // the parallel::distributed::Triangulation of their mesh; consecutive
+  // polynomial levels with the same stride share one.
+  void
+  reduce_ranks_on_coarse_levels(
+    const unsigned int                                             n_h_levels,
+    const unsigned int                                             top_p_level,
+    const std::function<std::vector<dealii::Point<dim>>(
+      typename dealii::Triangulation<dim>::cell_iterator const)> & mapping_function)
+  {
+    namespace NR = ExaDG::GridUtilities::NestedRepartitioning;
+    if(settings.coarse_min_dofs_per_rank <= 0)
+      return;
+
+    const auto source_of =
+      [&](const unsigned int level) -> std::shared_ptr<const Triangulation<dim>> {
+      const auto & tria = level_triangulations[std::min(level, n_h_levels - 1)];
+      if(const auto repartitioned =
+           dynamic_cast<const NR::RepartitionedTriangulation<dim> *>(tria.get()))
+        return repartitioned->get_source();
+      if(dynamic_cast<const parallel::distributed::Triangulation<dim> *>(tria.get()))
+        return tria;
+      return nullptr;
+    };
+    const MPI_Comm       comm    = level_triangulations[max_level]->get_mpi_communicator();
+    const unsigned int   n_ranks = Utilities::MPI::n_mpi_processes(comm);
+    const NR::NodeLayout nodes(comm, settings.transfer_ranks_per_node);
+
+    // estimated unknowns of the levels from 'top_p_level' downwards
+    std::vector<double> n_dofs;
+    for(int level = top_p_level; level >= 0; --level)
+    {
+      const unsigned int degree = level < static_cast<int>(n_h_levels) ?
+                                    fe_hierarchy[0]->degree :
+                                    fe_hierarchy[level - n_h_levels + 1]->degree;
+      n_dofs.push_back(level_triangulations[level]->n_global_active_cells() *
+                       Utilities::fixed_power<dim>(static_cast<double>(degree)));
+    }
+    const std::vector<unsigned int> strides = NR::compute_rank_strides(
+      n_dofs, n_ranks, nodes, settings.coarse_min_dofs_per_rank, settings.coarse_max_fan_in);
+    const unsigned int first =
+      std::find_if(strides.begin(), strides.end(), [](unsigned int s) { return s > 1; }) -
+      strides.begin();
+    if(first == strides.size())
+      return;
+
+    // the chain of distinct (source, stride) pairs from the finest reduced
+    // level downwards
+    std::vector<const Triangulation<dim> *>                chain;
+    std::vector<std::shared_ptr<const Triangulation<dim>>> chain_sources;
+    std::vector<unsigned int>                              chain_strides;
+    std::vector<unsigned int>                              chain_index(max_level + 1);
+    for(unsigned int k = first; k < strides.size(); ++k)
+    {
+      const unsigned int level  = top_p_level - k;
+      const auto         source = source_of(level);
+      AssertThrow(source != nullptr,
+                  ExcMessage("Fewer ranks on the coarse levels need a "
+                             "parallel::distributed::Triangulation for each level's mesh"));
+      if(chain.empty() || source.get() != chain.back() || strides[k] != chain_strides.back())
+      {
+        chain.push_back(source.get());
+        chain_sources.push_back(source);
+        chain_strides.push_back(strides[k]);
+      }
+      chain_index[level] = chain.size() - 1;
+    }
+    const unsigned int               finest     = top_p_level - first;
+    const std::vector<NR::Partition> partitions = NR::compute_partitions<dim>(
+      *level_triangulations[finest + 1], chain, nodes, false, chain_strides);
+    std::vector<std::shared_ptr<const Triangulation<dim>>> trias(chain.size());
+    for(unsigned int i = 0; i < chain.size(); ++i)
+      trias[i] = NR::create_triangulation<dim>(chain_sources[i], partitions[i], {}, false);
+
+    std::vector<std::shared_ptr<const Mapping<dim>>> mappings(chain.size());
+    for(int level = finest; level >= 0; --level)
+    {
+      const unsigned int i        = chain_index[level];
+      level_triangulations[level] = trias[i];
+      if(level >= static_cast<int>(n_h_levels) && !mappings[i])
+      {
+        // the mapping function gives the vertices, i.e., a linear geometry,
+        // unlike the high-order mapping of these levels on all ranks
+        AssertThrow(mapping_function,
+                    ExcMessage("Fewer ranks on polynomial levels need the mapping function"));
+        auto mapping = std::make_shared<MappingQCache<dim>>(1);
+        mapping->initialize(*trias[i], vertex_mapping_function(mapping_function));
+        mappings[i] = mapping;
+      }
+      if(level >= static_cast<int>(n_h_levels))
+        level_mappings[level] = mappings[i];
+    }
+
+    if(!is_test)
+    {
+      std::ostringstream out;
+      out << "Pressure MG levels on fewer ranks (min DoFs per rank "
+          << settings.coarse_min_dofs_per_rank << ", max fan-in " << settings.coarse_max_fan_in
+          << ", " << nodes.ranks_per_node() << " ranks per node):" << std::endl;
+      for(int level = top_p_level; level >= 0; --level)
+      {
+        const unsigned int k        = top_p_level - level;
+        const unsigned int n_cells  = level_triangulations[level]->n_locally_owned_active_cells();
+        const unsigned int n_active = Utilities::MPI::sum<unsigned int>(n_cells > 0 ? 1 : 0, comm);
+        unsigned int       n_active_nodes = 0;
+        {
+          std::vector<unsigned int>       per_node(nodes.n_nodes, 0);
+          const std::vector<unsigned int> all = Utilities::MPI::all_gather(comm, n_cells);
+          for(unsigned int r = 0; r < all.size(); ++r)
+            per_node[nodes.node_index_of_rank[r]] += all[r];
+          for(const unsigned int c : per_node)
+            n_active_nodes += c > 0;
+        }
+        const auto cells = Utilities::MPI::min_max_avg(static_cast<double>(n_cells), comm);
+        out << "  level " << std::setw(2) << level << ": " << std::setw(11)
+            << static_cast<std::uint64_t>(n_dofs[k]) << " DoFs (est.), stride " << std::setw(4)
+            << strides[k] << ", active ranks " << std::setw(5) << n_active << " on "
+            << n_active_nodes << " nodes, cells per active rank avg "
+            << cells.sum / std::max(1u, n_active) << " max " << cells.max << std::endl;
+      }
+      if(Utilities::MPI::this_mpi_process(comm) == 0)
+        std::cout << out.str() << std::endl;
+    }
   }
 
   // Switch an FE level to the x-z patch layout with
@@ -3269,6 +3445,11 @@ private:
   std::vector<std::shared_ptr<const dealii::Triangulation<dim>>> coarse_triangulations;
 
   const dealii::MGLevelObject<std::unique_ptr<dealii::FE_Q<dim>>> fe_hierarchy;
+  // the triangulation and (if not the default) the mapping of each level,
+  // and the kind of transfer to the next coarser level, see the constructor
+  std::vector<std::shared_ptr<const Triangulation<dim>>> level_triangulations;
+  std::vector<std::shared_ptr<const Mapping<dim>>>       level_mappings;
+  std::vector<unsigned int>                              transfer_kinds;
 
   const unsigned int min_level;
   const unsigned int max_level;

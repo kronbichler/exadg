@@ -256,6 +256,16 @@ struct SolverSettingsExtruded
   //   each node, such that the transfers move no data between nodes
   std::string coarse_partitioning = "P4est";
 
+  // run the levels of the pressure multigrid from the polynomial levels on
+  // the coarsest triangulation of the anisotropic transfers downwards on
+  // fewer ranks, every stride-th rank (stride grows within each node first,
+  // keeping all nodes active), such that each active rank has at least this
+  // many unknowns; 0 = all ranks on all levels
+  double coarse_min_dofs_per_rank = 0;
+  // maximum growth factor of the stride from one level to the next coarser
+  // one, i.e., the number of ranks whose data a leader receives
+  unsigned int coarse_max_fan_in = 8;
+
   void
   add_parameters(dealii::ParameterHandler & prm,
                  const std::string &        subsection_name = "SolverSettingsExtruded")
@@ -429,6 +439,16 @@ struct SolverSettingsExtruded
                         "Partition of the nested coarse triangulations: space-filling curve, "
                         "owner of the first child, or the latter balanced within the node",
                         dealii::Patterns::Selection("P4est|Injection|InjectionNodeBalance"));
+      prm.add_parameter("CoarseMinDoFsPerRank",
+                        coarse_min_dofs_per_rank,
+                        "Minimum unknowns per active rank on the coarse multigrid levels, "
+                        "0 = all ranks",
+                        dealii::Patterns::Double(0));
+      prm.add_parameter("CoarseMaxFanIn",
+                        coarse_max_fan_in,
+                        "Maximum number of ranks merged into one from a level to the next "
+                        "coarser one",
+                        dealii::Patterns::Integer(2));
     }
     prm.leave_subsection();
   }
@@ -490,6 +510,8 @@ struct SolverSettingsExtruded
            str(transfer_ranks_per_node));
     line("Coarse partition dry run:", str(coarse_partition_dry_run));
     line("Coarse partitioning:", coarse_partitioning);
+    line("Coarse min DoFs per rank / max fan-in:",
+         str(coarse_min_dofs_per_rank) + " / " + str(coarse_max_fan_in));
   }
 };
 
