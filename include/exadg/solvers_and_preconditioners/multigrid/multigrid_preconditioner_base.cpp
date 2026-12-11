@@ -140,7 +140,7 @@ MultigridPreconditionerBase<dim, Number, MultigridNumber>::initialize_levels(
   std::vector<unsigned int> dealii_tria_levels;
 
 
-  // setup h-levels
+  // set up h-levels
 
   // In case only a single h-level exists
   if(not(data.involves_h_transfer()) or (grid->triangulation->n_global_levels() == 1))
@@ -171,7 +171,7 @@ MultigridPreconditionerBase<dim, Number, MultigridNumber>::initialize_levels(
   }
 
 
-  // setup p-levels
+  // set up p-levels
   if(mg_type == MultigridType::hMG)
   {
     p_levels.push_back({degree, is_dg});
@@ -229,7 +229,7 @@ MultigridPreconditionerBase<dim, Number, MultigridNumber>::initialize_levels(
     std::reverse(std::begin(p_levels), std::end(p_levels));
   }
 
-  // setup global-levels from coarse to fine and inserting via push_back
+  // set up global-levels from coarse to fine and inserting via push_back
   if(mg_type == MultigridType::hMG)
   {
     for(unsigned int h = 0; h < h_levels.size(); h++)
@@ -398,7 +398,7 @@ MultigridPreconditionerBase<dim, Number, MultigridNumber>::
 
   if(grid->coarse_triangulations.size() > 0 or not(is_hypercube_mesh_without_hanging_nodes))
   {
-    // setup dof-handler and constrained dofs for all multigrid levels
+    // set up dof-handler and constrained dofs for all multigrid levels
     for_all_levels([&](unsigned int const l) {
       auto const & level = level_info[l];
 
@@ -509,7 +509,7 @@ MultigridPreconditionerBase<dim, Number, MultigridNumber>::
     std::map<MGDoFHandlerIdentifier, std::shared_ptr<dealii::MGConstrainedDoFs>>
       map_constrained_dofs;
 
-    // setup dof-handler and constrained dofs for each p-level
+    // set up dof-handler and constrained dofs for each p-level
     for(auto level : p_levels)
     {
       // create finite element

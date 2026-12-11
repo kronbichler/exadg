@@ -23,8 +23,11 @@
 #include <algorithm>
 
 // deal.II
+#include <deal.II/base/conditional_ostream.h>
+#include <deal.II/base/qprojector.h>
 #include <deal.II/base/timer.h>
 #include <deal.II/fe/fe_dgq.h>
+#include <deal.II/fe/fe_raviart_thomas.h>
 #include <deal.II/fe/fe_system.h>
 #include <deal.II/fe/fe_values.h>
 #include <deal.II/grid/grid_tools.h>
@@ -94,7 +97,10 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::LinePlotCalculatorStatisti
     time_last(0.0),
     averaging_direction(2),
     write_final_output(false),
-    rt_operator(nullptr)
+    rt_operator(nullptr),
+    lifting_is_set_up(false),
+    lifting_constraints(nullptr),
+    checked_normal_jumps(false)
 {
   AssertThrow(get_element_type(dof_handler_velocity.get_triangulation()) == ElementType::Hypercube,
               dealii::ExcMessage("Only implemented for hypercube elements."));
@@ -210,8 +216,59 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::intersect_lines_with_cell(
 
 template<int dim, typename Number>
 void
+LinePlotCalculatorStatisticsHomogeneous<dim, Number>::fill_rt_shape_values()
+{
+  dealii::QGauss<1> gauss_1d(dof_handler_velocity.get_fe().degree + 1);
+  dealii::internal::MatrixFreeFunctions::ShapeInfo<Number> shape_info(
+    gauss_1d, dof_handler_velocity.get_fe());
+  if(shape_info.element_type == dealii::internal::MatrixFreeFunctions::tensor_raviart_thomas)
+  {
+    const unsigned int n_n    = shape_info.data[0].fe_degree + 1;
+    const unsigned int n_t    = shape_info.data[1].fe_degree + 1;
+    const unsigned int n_cols = (n_n + 1) / 2;
+    const unsigned int n_rows = 2;
+    shape_values_eo_n.resize(n_cols * n_rows);
+    for(unsigned int i = 0; i < n_cols; ++i)
+      for(unsigned int j = 0; j < (n_n + 1) / 2; ++j)
+      {
+        if(i == n_cols - 1 && n_n % 2 == 1)
+          shape_values_eo_n[2 * i][j] = 0.5 * shape_info.data[0].shape_values[i * n_n + j];
+        else
+          shape_values_eo_n[2 * i][j] =
+            0.5 * (shape_info.data[0].shape_values[i * n_n + j] +
+                   shape_info.data[0].shape_values[i * n_n + n_n - 1 - j]);
+        shape_values_eo_n[2 * i + 1][j] =
+          0.5 * (shape_info.data[0].shape_values[i * n_n + j] -
+                 shape_info.data[0].shape_values[i * n_n + n_n - 1 - j]);
+      }
+    shape_values_eo_t.resize(n_cols * n_rows);
+    for(unsigned int i = 0; i < (n_t + 1) / 2; ++i)
+      for(unsigned int j = 0; j < (n_n + 1) / 2; ++j)
+      {
+        if(i == n_cols - 1 && n_t % 2 == 1)
+          shape_values_eo_t[2 * i][j] = 0.5 * shape_info.data[1].shape_values[i * n_n + j];
+        else
+          shape_values_eo_t[2 * i][j] =
+            0.5 * (shape_info.data[1].shape_values[i * n_n + j] +
+                   shape_info.data[1].shape_values[i * n_n + n_n - 1 - j]);
+        shape_values_eo_t[2 * i + 1][j] =
+          0.5 * (shape_info.data[1].shape_values[i * n_n + j] -
+                 shape_info.data[1].shape_values[i * n_n + n_n - 1 - j]);
+      }
+  }
+  else
+  {
+    shape_values_eo_dgq = shape_info.data[0].shape_values_eo;
+  }
+}
+
+
+
+template<int dim, typename Number>
+void
 LinePlotCalculatorStatisticsHomogeneous<dim, Number>::setup(
-  LinePlotDataStatistics<dim> const & data_in)
+  LinePlotDataStatistics<dim> const &       data_in,
+  dealii::AffineConstraints<Number> const * velocity_constraints)
 {
   time_all = 0;
   data     = data_in;
@@ -251,6 +308,8 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::setup(
     dissipation_time_integral_global.resize(data.lines.size());
     dissipation_last_global.resize(data.lines.size());
     dissipation_variance_last_global.resize(data.lines.size());
+    dissipation_lifted_time_integral_global.resize(data.lines.size());
+    dissipation_lifted_last_global.resize(data.lines.size());
 
     grid_size_time_integral_global.resize(data.lines.size());
 
@@ -299,6 +358,8 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::setup(
         dissipation_time_integral_global[line_iterator].resize(line->n_points);
         dissipation_last_global[line_iterator].resize(line->n_points);
         dissipation_variance_last_global[line_iterator].resize(line->n_points);
+        dissipation_lifted_time_integral_global[line_iterator].resize(line->n_points);
+        dissipation_lifted_last_global[line_iterator].resize(line->n_points);
 
         grid_size_time_integral_global[line_iterator].resize(line->n_points);
       }
@@ -434,47 +495,7 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::setup(
     assert_all_line_points_are_found();
 
     dof_indices_on_cell.clear();
-    dealii::internal::MatrixFreeFunctions::ShapeInfo<Number> shape_info(
-      gauss_1d, dof_handler_velocity.get_fe());
-    if(shape_info.element_type == dealii::internal::MatrixFreeFunctions::tensor_raviart_thomas)
-    {
-      const unsigned int n_n    = shape_info.data[0].fe_degree + 1;
-      const unsigned int n_t    = shape_info.data[1].fe_degree + 1;
-      const unsigned int n_cols = (n_n + 1) / 2;
-      const unsigned int n_rows = 2;
-      shape_values_eo_n.resize(n_cols * n_rows);
-      for(unsigned int i = 0; i < n_cols; ++i)
-        for(unsigned int j = 0; j < (n_n + 1) / 2; ++j)
-        {
-          if(i == n_cols - 1 && n_n % 2 == 1)
-            shape_values_eo_n[2 * i][j] = 0.5 * shape_info.data[0].shape_values[i * n_n + j];
-          else
-            shape_values_eo_n[2 * i][j] =
-              0.5 * (shape_info.data[0].shape_values[i * n_n + j] +
-                     shape_info.data[0].shape_values[i * n_n + n_n - 1 - j]);
-          shape_values_eo_n[2 * i + 1][j] =
-            0.5 * (shape_info.data[0].shape_values[i * n_n + j] -
-                   shape_info.data[0].shape_values[i * n_n + n_n - 1 - j]);
-        }
-      shape_values_eo_t.resize(n_cols * n_rows);
-      for(unsigned int i = 0; i < (n_t + 1) / 2; ++i)
-        for(unsigned int j = 0; j < (n_n + 1) / 2; ++j)
-        {
-          if(i == n_cols - 1 && n_t % 2 == 1)
-            shape_values_eo_t[2 * i][j] = 0.5 * shape_info.data[1].shape_values[i * n_n + j];
-          else
-            shape_values_eo_t[2 * i][j] =
-              0.5 * (shape_info.data[1].shape_values[i * n_n + j] +
-                     shape_info.data[1].shape_values[i * n_n + n_n - 1 - j]);
-          shape_values_eo_t[2 * i + 1][j] =
-            0.5 * (shape_info.data[1].shape_values[i * n_n + j] -
-                   shape_info.data[1].shape_values[i * n_n + n_n - 1 - j]);
-        }
-    }
-    else
-    {
-      shape_values_eo_dgq = shape_info.data[0].shape_values_eo;
-    }
+    fill_rt_shape_values();
 
     polynomials_nodal =
       dealii::Polynomials::generate_complete_Lagrange_basis(gauss_1d.get_points());
@@ -508,6 +529,9 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::setup(
       *nonmatching_mapping_info, dof_handler_pressure.get_fe());
 
 
+    if(velocity_constraints != nullptr)
+      setup_lifting(*velocity_constraints);
+
     create_directories(data.directory, mpi_comm);
   }
 }
@@ -518,7 +542,8 @@ template<int dim, typename Number>
 void
 LinePlotCalculatorStatisticsHomogeneous<dim, Number>::setup(
   LinePlotDataStatistics<dim> const &                    data_in,
-  RTOperator::RaviartThomasOperator<dim, Number> const & rt_operator)
+  RTOperator::RaviartThomasOperator<dim, Number> const & rt_operator,
+  dealii::AffineConstraints<Number> const *              velocity_constraints)
 {
   time_all          = 0;
   data              = data_in;
@@ -559,6 +584,8 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::setup(
     dissipation_time_integral_global.resize(data.lines.size());
     dissipation_last_global.resize(data.lines.size());
     dissipation_variance_last_global.resize(data.lines.size());
+    dissipation_lifted_time_integral_global.resize(data.lines.size());
+    dissipation_lifted_last_global.resize(data.lines.size());
 
     grid_size_time_integral_global.resize(data.lines.size());
 
@@ -607,6 +634,8 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::setup(
         dissipation_time_integral_global[line_iterator].resize(line->n_points);
         dissipation_last_global[line_iterator].resize(line->n_points);
         dissipation_variance_last_global[line_iterator].resize(line->n_points);
+        dissipation_lifted_time_integral_global[line_iterator].resize(line->n_points);
+        dissipation_lifted_last_global[line_iterator].resize(line->n_points);
 
         grid_size_time_integral_global[line_iterator].resize(line->n_points);
       }
@@ -788,6 +817,9 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::setup(
     evaluator_p = std::make_shared<dealii::FEPointEvaluation<1, dim, dim, Number>>(
       *nonmatching_mapping_info, dof_handler_pressure.get_fe());
 
+    if(velocity_constraints != nullptr)
+      setup_lifting(*velocity_constraints);
+
     create_directories(data.directory, mpi_comm);
   }
 }
@@ -811,6 +843,12 @@ template<int dim, typename Number>
 void
 LinePlotCalculatorStatisticsHomogeneous<dim, Number>::write_output(double const time)
 {
+  // Nothing to write without samples, e.g. in the first time step of a run
+  // (where no time step has been sampled yet) or when the output was already
+  // written in the same time step; the averages would be NaN.
+  if(number_of_samples == 0)
+    return;
+
   do_write_output(time);
 
   if(data.reset_integral_on_write)
@@ -1030,6 +1068,618 @@ read_rt_cell_values(const unsigned int                                          
 
 template<int dim, typename Number>
 void
+LinePlotCalculatorStatisticsHomogeneous<dim, Number>::setup_lifting(
+  dealii::AffineConstraints<Number> const & constraints)
+{
+  dealii::FiniteElement<dim> const & fe = dof_handler_velocity.get_fe();
+  if(dynamic_cast<dealii::FE_RaviartThomasNodal<dim> const *>(&fe) == nullptr)
+    return;
+
+  AssertThrow(averaging_direction == dim - 1, dealii::ExcNotImplemented());
+
+  if(shape_values_eo_n.empty())
+    fill_rt_shape_values();
+
+  unsigned int const n               = fe.degree + 1;
+  unsigned int const n_face_points   = dealii::Utilities::pow(n, dim - 1);
+  unsigned int const n_cell_points   = dealii::Utilities::pow(n, dim);
+  unsigned int const dofs_per_face   = fe.n_dofs_per_face();
+  unsigned int const start_cell_dofs = 2 * dim * dofs_per_face;
+  unsigned int const n_cell_dofs     = fe.n_dofs_per_cell() - start_cell_dofs;
+
+  dealii::QGauss<1> const gauss_1d(n);
+  {
+    std::vector<dealii::Polynomials::Polynomial<double>> const lagrange =
+      dealii::Polynomials::generate_complete_Lagrange_basis(gauss_1d.get_points());
+    for(unsigned int s = 0; s < 2; ++s)
+    {
+      lifting_face_values[s].resize(n);
+      lifting_face_values_by_weight[s].resize(n);
+      for(unsigned int i = 0; i < n; ++i)
+      {
+        lifting_face_values[s][i]           = lagrange[i].value(double(s));
+        lifting_face_values_by_weight[s][i] = lagrange[i].value(double(s)) / gauss_1d.weight(i);
+      }
+    }
+  }
+
+  // Points on the faces in the lexicographic order of the tangential
+  // coordinates, and evaluators for the geometry
+  dealii::FE_DGQ<dim> const            fe_dummy(0);
+  std::vector<dealii::Quadrature<dim>> face_quadratures;
+  for(unsigned int f = 0; f < 2 * dim; ++f)
+  {
+    unsigned int const              d = f / 2;
+    std::vector<dealii::Point<dim>> points(n_face_points);
+    for(unsigned int t = 0; t < n_face_points; ++t)
+    {
+      unsigned int idx[2] = {t % n, t / n};
+      for(unsigned int e = 0, c = 0; e < dim; ++e)
+        if(e == d)
+          points[t][e] = double(f % 2);
+        else
+          points[t][e] = gauss_1d.point(idx[c++])[0];
+    }
+    face_quadratures.emplace_back(points, std::vector<double>(n_face_points, 1.0));
+  }
+  dealii::FEValues<dim>                               fe_values_cell(mapping,
+                                       fe_dummy,
+                                       dealii::Quadrature<dim>(gauss_1d),
+                                       dealii::update_jacobians);
+  std::vector<std::shared_ptr<dealii::FEValues<dim>>> fe_values_face;
+  for(unsigned int f = 0; f < 2 * dim; ++f)
+    fe_values_face.push_back(
+      std::make_shared<dealii::FEValues<dim>>(mapping,
+                                              fe_dummy,
+                                              face_quadratures[f],
+                                              dealii::update_jacobians |
+                                                dealii::update_quadrature_points));
+
+  std::vector<std::vector<unsigned int>> const face_permutation =
+    ::Helper::get_rt_face_permutation(fe);
+
+  // Resolve the constraints of the periodic faces to the DoF numbers shared
+  // with the other side, the remaining constraints need to be homogeneous
+  // Dirichlet constraints, which give zero values
+  auto const resolve = [&](dealii::types::global_dof_index const a) {
+    auto const line = constraints.get_constraint_entries(a);
+    if(line != nullptr && line->size() == 1 && (*line)[0].second == Number(1.0))
+      return (*line)[0].first;
+    AssertThrow(line == nullptr || line->empty(),
+                dealii::ExcMessage("Unsupported constraint for lifting"));
+    AssertThrow(not constraints.is_inhomogeneously_constrained(a),
+                dealii::ExcMessage("Lifting only implemented for homogeneous Dirichlet data"));
+    return a;
+  };
+
+  dealii::IndexSet const & owned_dofs = dof_handler_velocity.locally_owned_dofs();
+  dealii::IndexSet         ghost_dofs(owned_dofs.size());
+
+  // Starting DoF index of the 2*dim faces and the cell interior in global
+  // numbering
+  std::vector<dealii::types::global_dof_index> dof_indices(fe.n_dofs_per_cell());
+  auto const                                   get_entity_indices =
+    [&](typename dealii::DoFHandler<dim>::cell_iterator const & cell) {
+      cell->get_dof_indices(dof_indices);
+      for(dealii::types::global_dof_index & a : dof_indices)
+        a = resolve(a);
+      std::array<dealii::types::global_dof_index, 2 * dim + 1> entities;
+      for(unsigned int f = 0; f < 2 * dim; ++f)
+      {
+        entities[f] = dof_indices[f * dofs_per_face] - face_permutation[f][0];
+        for(unsigned int i = 0; i < dofs_per_face; ++i)
+          AssertThrow(dof_indices[f * dofs_per_face + i] == entities[f] + face_permutation[f][i],
+                      dealii::ExcMessage("The DoFs of each face need to be contiguous"));
+      }
+      entities[2 * dim] = dof_indices[start_cell_dofs];
+      for(unsigned int i = 0; i < n_cell_dofs; ++i)
+        AssertThrow(dof_indices[start_cell_dofs + i] == entities[2 * dim] + i,
+                    dealii::ExcInternalError());
+      for(dealii::types::global_dof_index const a : dof_indices)
+        if(not owned_dofs.is_element(a))
+          ghost_dofs.add_index(a);
+      return entities;
+    };
+
+  auto const geometry_is_equal = [](LiftingGeometry const & a, LiftingGeometry const & b) {
+    auto const close = [](double const x, double const y, double const scale) {
+      return std::abs(x - y) <= 1e-10 * scale;
+    };
+    double scale = 0;
+    for(Number const v : a.det_jacobian)
+      scale = std::max<double>(scale, std::abs(v));
+    for(unsigned int q = 0; q < a.det_jacobian.size(); ++q)
+      if(not close(a.det_jacobian[q], b.det_jacobian[q], scale))
+        return false;
+    for(unsigned int i = 0; i < a.area_normal.size(); ++i)
+    {
+      if(a.neighbor_point[i] != b.neighbor_point[i])
+        return false;
+      double const scale_n = a.area_normal[i].norm() + 1e-300;
+      if((a.area_normal[i] - b.area_normal[i]).norm() > 1e-10 * scale_n)
+        return false;
+      double const scale_p = a.piola_cell[i].norm() + a.piola_neighbor[i].norm();
+      if((a.piola_cell[i] - b.piola_cell[i]).norm() > 1e-10 * scale_p ||
+         (a.piola_neighbor[i] - b.piola_neighbor[i]).norm() > 1e-10 * scale_p)
+        return false;
+    }
+    return true;
+  };
+
+  // geometry data of the cells in the same column (same coordinates except
+  // in the averaging direction)
+  std::map<std::array<long long, dim - 1>, std::vector<unsigned int>> geometry_of_column;
+
+  lifting_geometry.clear();
+  lifting_cell_data.clear();
+  lifting_cell_data.resize(data.lines.size());
+
+  std::vector<std::vector<std::array<dealii::types::global_dof_index, 2 * dim + 1>>>
+    global_entities_own(data.lines.size());
+  std::vector<
+    std::vector<std::array<std::array<dealii::types::global_dof_index, 2 * dim + 1>, 2 * dim>>>
+    global_entities_neighbor(data.lines.size());
+
+  for(unsigned int line_index = 0; line_index < data.lines.size(); ++line_index)
+  {
+    bool has_dissipation = false;
+    for(std::shared_ptr<Quantity> const & quantity : data.lines[line_index]->quantities)
+      if(quantity->type == QuantityType::Dissipation)
+        has_dissipation = true;
+    if(not has_dissipation)
+      continue;
+
+    auto const &                         cells = cells_and_ref_points[line_index];
+    std::map<unsigned int, unsigned int> active_index_to_line_index;
+    for(unsigned int j = 0; j < cells.size(); ++j)
+      active_index_to_line_index[cells[j].first->active_cell_index()] = j;
+
+    lifting_cell_data[line_index].resize(cells.size());
+    global_entities_own[line_index].resize(cells.size());
+    global_entities_neighbor[line_index].resize(cells.size());
+
+    for(unsigned int j = 0; j < cells.size(); ++j)
+    {
+      typename dealii::DoFHandler<dim>::active_cell_iterator const & cell = cells[j].first;
+      LiftingCellData & cell_data        = lifting_cell_data[line_index][j];
+      global_entities_own[line_index][j] = get_entity_indices(cell);
+
+      LiftingGeometry geometry;
+      geometry.det_jacobian.resize(n_cell_points);
+      geometry.piola_cell.resize(2 * dim * n_face_points);
+      geometry.piola_neighbor.resize(2 * dim * n_face_points);
+      geometry.area_normal.resize(2 * dim * n_face_points);
+      geometry.neighbor_point.resize(2 * dim * n_face_points,
+                                     dealii::numbers::invalid_unsigned_int);
+
+      fe_values_cell.reinit(typename dealii::Triangulation<dim>::cell_iterator(cell));
+      for(unsigned int q = 0; q < n_cell_points; ++q)
+      {
+        dealii::Tensor<2, dim> const jac = fe_values_cell.jacobian(q);
+        geometry.det_jacobian[q]         = determinant(jac);
+      }
+
+      for(unsigned int f = 0; f < 2 * dim; ++f)
+      {
+        dealii::FEValues<dim> & fe_face = *fe_values_face[f];
+        fe_face.reinit(typename dealii::Triangulation<dim>::cell_iterator(cell));
+        std::vector<dealii::Point<dim>> const points_cell = fe_face.get_quadrature_points();
+        dealii::Tensor<1, dim>                normal_ref;
+        normal_ref[f / 2] = (f % 2) ? 1.0 : -1.0;
+        for(unsigned int t = 0; t < n_face_points; ++t)
+        {
+          dealii::Tensor<2, dim> const jac            = fe_face.jacobian(t);
+          double const                 det            = determinant(jac);
+          geometry.piola_cell[f * n_face_points + t]  = jac / det;
+          geometry.area_normal[f * n_face_points + t] = det * (transpose(invert(jac)) * normal_ref);
+        }
+
+        bool const has_neighbor       = cell->has_periodic_neighbor(f) || not cell->at_boundary(f);
+        cell_data.neighbor_face[f]    = dealii::numbers::invalid_unsigned_int;
+        cell_data.neighbor_in_line[f] = dealii::numbers::invalid_unsigned_int;
+        if(not has_neighbor)
+          continue;
+
+        bool const is_periodic = cell->has_periodic_neighbor(f);
+        typename dealii::DoFHandler<dim>::cell_iterator const neighbor =
+          is_periodic ? cell->periodic_neighbor(f) : cell->neighbor(f);
+        AssertThrow(neighbor->is_active() && neighbor->level() == cell->level() &&
+                      not neighbor->is_artificial(),
+                    dealii::ExcNotImplemented("Lifting not implemented for hanging nodes"));
+        unsigned int const face_neighbor =
+          is_periodic ? cell->periodic_neighbor_face_no(f) : cell->neighbor_face_no(f);
+        cell_data.neighbor_face[f] = face_neighbor;
+
+        auto const it = active_index_to_line_index.find(neighbor->active_cell_index());
+        if(it != active_index_to_line_index.end())
+          cell_data.neighbor_in_line[f] = it->second;
+        else
+          global_entities_neighbor[line_index][j][f] = get_entity_indices(neighbor);
+
+        // match the points on the two sides of the face by their position,
+        // removing the shift of periodic faces via the face centers
+        dealii::FEValues<dim> & fe_face_n = *fe_values_face[face_neighbor];
+        fe_face_n.reinit(typename dealii::Triangulation<dim>::cell_iterator(neighbor));
+        std::vector<dealii::Point<dim>> const & points_neighbor = fe_face_n.get_quadrature_points();
+        dealii::Tensor<1, dim>                  shift;
+        for(unsigned int t = 0; t < n_face_points; ++t)
+          shift += (points_cell[t] - points_neighbor[t]) / double(n_face_points);
+        double const tolerance = 1e-6 * cell->diameter();
+        for(unsigned int t = 0; t < n_face_points; ++t)
+        {
+          unsigned int match    = dealii::numbers::invalid_unsigned_int;
+          double       min_dist = std::numeric_limits<double>::max();
+          for(unsigned int t2 = 0; t2 < n_face_points; ++t2)
+          {
+            double const dist = (points_cell[t] - (points_neighbor[t2] + shift)).norm();
+            if(dist < min_dist)
+            {
+              min_dist = dist;
+              match    = t2;
+            }
+          }
+          AssertThrow(min_dist < tolerance,
+                      dealii::ExcMessage("Could not match points on face, distance " +
+                                         std::to_string(min_dist)));
+          geometry.neighbor_point[f * n_face_points + t] = match;
+          dealii::Tensor<2, dim> const jac               = fe_face_n.jacobian(match);
+          geometry.piola_neighbor[f * n_face_points + t] = jac / determinant(jac);
+        }
+      }
+
+      // find or insert geometry data
+      std::array<long long, dim - 1> key;
+      {
+        dealii::Point<dim> const center = cell->center();
+        double const             h      = cell->minimum_vertex_distance();
+        for(unsigned int d = 0, c = 0; d < dim; ++d)
+          if(d != averaging_direction)
+            key[c++] = std::llround(center[d] / (1e-3 * h));
+      }
+      std::vector<unsigned int> & candidates = geometry_of_column[key];
+      cell_data.geometry_index               = dealii::numbers::invalid_unsigned_int;
+      for(unsigned int const c : candidates)
+        if(geometry_is_equal(lifting_geometry[c], geometry))
+        {
+          cell_data.geometry_index = c;
+          break;
+        }
+      if(cell_data.geometry_index == dealii::numbers::invalid_unsigned_int)
+      {
+        cell_data.geometry_index = lifting_geometry.size();
+        candidates.push_back(lifting_geometry.size());
+        lifting_geometry.push_back(std::move(geometry));
+      }
+    }
+  }
+
+  // Vector with ghosts for all needed cells, and translation of the indices
+  ghost_dofs.compress();
+  auto const partitioner =
+    std::make_shared<dealii::Utilities::MPI::Partitioner>(owned_dofs, ghost_dofs, mpi_comm);
+  velocity_lifting.reinit(partitioner);
+
+  auto const to_local =
+    [&](std::array<dealii::types::global_dof_index, 2 * dim + 1> const & global) {
+      std::array<unsigned int, 2 * dim + 1> local;
+      for(unsigned int e = 0; e < 2 * dim + 1; ++e)
+      {
+        unsigned int const n_dofs = (e < 2 * dim) ? dofs_per_face : n_cell_dofs;
+        local[e]                  = partitioner->global_to_local(global[e]);
+        AssertThrow(partitioner->global_to_local(global[e] + n_dofs - 1) == local[e] + n_dofs - 1,
+                    dealii::ExcInternalError());
+      }
+      return local;
+    };
+  for(unsigned int line_index = 0; line_index < data.lines.size(); ++line_index)
+    for(unsigned int j = 0; j < lifting_cell_data[line_index].size(); ++j)
+    {
+      LiftingCellData & cell_data = lifting_cell_data[line_index][j];
+      cell_data.dof_indices       = to_local(global_entities_own[line_index][j]);
+      for(unsigned int f = 0; f < 2 * dim; ++f)
+        if(cell_data.neighbor_face[f] != dealii::numbers::invalid_unsigned_int &&
+           cell_data.neighbor_in_line[f] == dealii::numbers::invalid_unsigned_int)
+          cell_data.neighbor_dof_indices[f] = to_local(global_entities_neighbor[line_index][j][f]);
+    }
+
+  lifting_constrained_owned_dofs.clear();
+  for(unsigned int i = 0; i < owned_dofs.n_elements(); ++i)
+    if(constraints.is_constrained(owned_dofs.nth_index_in_set(i)))
+      lifting_constrained_owned_dofs.push_back(i);
+
+  lifting_is_set_up   = true;
+  lifting_constraints = &constraints;
+
+  unsigned int n_cells = 0;
+  for(auto const & cells : lifting_cell_data)
+    n_cells += cells.size();
+  dealii::ConditionalOStream pcout(std::cout,
+                                   dealii::Utilities::MPI::this_mpi_process(mpi_comm) == 0);
+  pcout << "Line plot statistics: lifted gradient for dissipation on "
+        << dealii::Utilities::MPI::sum(n_cells, mpi_comm) << " cells with "
+        << dealii::Utilities::MPI::sum(static_cast<unsigned int>(lifting_geometry.size()), mpi_comm)
+        << " distinct geometries" << std::endl;
+}
+
+
+
+template<int dim, typename Number>
+void
+LinePlotCalculatorStatisticsHomogeneous<dim, Number>::compute_lifting_on_cell(
+  unsigned int const                            line_index,
+  unsigned int const                            cell_index_in_line,
+  std::vector<dealii::Tensor<2, dim, Number>> & lifting,
+  std::vector<dealii::Tensor<1, dim, Number>> & tmp_neighbor,
+  std::vector<Number> &                         tmp_array,
+  double &                                      max_normal_jump)
+{
+  LiftingCellData const & cell_data = lifting_cell_data[line_index][cell_index_in_line];
+  LiftingGeometry const & geometry  = lifting_geometry[cell_data.geometry_index];
+
+  unsigned int const n             = dof_handler_velocity.get_fe().degree + 1;
+  unsigned int const n_face_points = dealii::Utilities::pow(n, dim - 1);
+  unsigned int const n_cell_points = dealii::Utilities::pow(n, dim);
+  unsigned int const strides[3]    = {1, n, n * n};
+
+  // offset of the point with index t on face f of the cell (excluding the
+  // index in normal direction)
+  auto const face_offset = [&](unsigned int const f, unsigned int const t) {
+    unsigned int const idx[2] = {t % n, t / n};
+    unsigned int       offset = 0;
+    for(unsigned int e = 0, c = 0; e < dim; ++e)
+      if(e != f / 2)
+        offset += idx[c++] * strides[e];
+    return offset;
+  };
+  // interpolate the reference velocity in the Gauss points to the point t on
+  // face f
+  auto const face_value =
+    [&](dealii::Tensor<1, dim, Number> const * values, unsigned int const f, unsigned int const t) {
+      unsigned int const             offset = face_offset(f, t);
+      unsigned int const             stride = strides[f / 2];
+      dealii::Tensor<1, dim, Number> result;
+      for(unsigned int i = 0; i < n; ++i)
+        result += lifting_face_values[f % 2][i] * values[offset + i * stride];
+      return result;
+    };
+
+  std::vector<dealii::Tensor<1, dim, Number>> const & values_cell =
+    reference_velocity_on_line[cell_index_in_line];
+
+  lifting.resize(n_cell_points);
+  std::fill(lifting.begin(), lifting.end(), dealii::Tensor<2, dim, Number>());
+
+  for(unsigned int f = 0; f < 2 * dim; ++f)
+  {
+    unsigned int const                     face_neighbor   = cell_data.neighbor_face[f];
+    dealii::Tensor<1, dim, Number> const * values_neighbor = nullptr;
+    if(face_neighbor != dealii::numbers::invalid_unsigned_int)
+    {
+      if(cell_data.neighbor_in_line[f] != dealii::numbers::invalid_unsigned_int)
+        values_neighbor = reference_velocity_on_line[cell_data.neighbor_in_line[f]].data();
+      else
+      {
+        tmp_neighbor.resize(n_cell_points);
+        read_rt_cell_values(dof_handler_velocity.get_fe().degree,
+                            velocity_lifting.begin(),
+                            shape_values_eo_n,
+                            shape_values_eo_t,
+                            cell_data.neighbor_dof_indices[f],
+                            tmp_array,
+                            tmp_neighbor);
+        values_neighbor = tmp_neighbor.data();
+      }
+    }
+
+    unsigned int const stride = strides[f / 2];
+    for(unsigned int t = 0; t < n_face_points; ++t)
+    {
+      unsigned int const                   idx = f * n_face_points + t;
+      dealii::Tensor<1, dim, Number> const u_cell =
+        geometry.piola_cell[idx] * face_value(values_cell.data(), f, t);
+
+      // u* - u with central flux u* = {{u}} on interior faces and u* = 0 on
+      // Dirichlet boundaries
+      dealii::Tensor<1, dim, Number> difference;
+      if(values_neighbor != nullptr)
+      {
+        dealii::Tensor<1, dim, Number> const u_neighbor =
+          geometry.piola_neighbor[idx] *
+          face_value(values_neighbor, face_neighbor, geometry.neighbor_point[idx]);
+        difference = Number(0.5) * (u_neighbor - u_cell);
+
+        // The normal component is continuous for H(div) conforming
+        // elements, which we use to check the matching of the face data
+        double const scale = (u_cell.norm() + u_neighbor.norm()) * geometry.area_normal[idx].norm();
+        if(scale > 0)
+          max_normal_jump =
+            std::max(max_normal_jump,
+                     std::abs(double((u_neighbor - u_cell) * geometry.area_normal[idx])) / scale);
+      }
+      else
+        difference = -u_cell;
+
+      dealii::Tensor<2, dim, Number> const jump =
+        outer_product(difference, geometry.area_normal[idx]);
+      unsigned int const offset = face_offset(f, t);
+      for(unsigned int i = 0; i < n; ++i)
+      {
+        unsigned int const q = offset + i * stride;
+        lifting[q] += (lifting_face_values_by_weight[f % 2][i] / geometry.det_jacobian[q]) * jump;
+      }
+    }
+  }
+}
+
+
+
+template<int dim, typename Number>
+void
+LinePlotCalculatorStatisticsHomogeneous<dim, Number>::check_lifting_on_cell(
+  unsigned int const                                  line_index,
+  unsigned int const                                  cell_index_in_line,
+  std::vector<dealii::Tensor<2, dim, Number>> const & lifting,
+  dealii::FEValues<dim> &                             fe_values,
+  dealii::FEFaceValues<dim> &                         fe_face_values,
+  dealii::FEFaceValues<dim> &                         fe_face_values_neighbor,
+  std::array<double, 5> &                             result) const
+{
+  typename dealii::DoFHandler<dim>::active_cell_iterator const & cell =
+    cells_and_ref_points[line_index][cell_index_in_line].first;
+  LiftingCellData const &            cell_data = lifting_cell_data[line_index][cell_index_in_line];
+  LiftingGeometry const &            geometry  = lifting_geometry[cell_data.geometry_index];
+  dealii::FiniteElement<dim> const & fe        = dof_handler_velocity.get_fe();
+  unsigned int const                 n         = fe.degree + 1;
+  dealii::QGauss<1> const            gauss_1d(n);
+  dealii::FEValuesExtractors::Vector const velocities(0);
+
+  // DoF values of a cell, resolving the constraints in the same way as
+  // setup_lifting(), but independently of the compressed indices
+  auto const get_dof_values = [&](typename dealii::DoFHandler<dim>::cell_iterator const & c) {
+    std::vector<dealii::types::global_dof_index> indices(fe.n_dofs_per_cell());
+    c->get_dof_indices(indices);
+    std::vector<double> values(fe.n_dofs_per_cell());
+    for(unsigned int i = 0; i < indices.size(); ++i)
+    {
+      auto const line = lifting_constraints->get_constraint_entries(indices[i]);
+      if(line != nullptr && line->size() == 1)
+        values[i] = velocity_lifting((*line)[0].first);
+      else if(lifting_constraints->is_constrained(indices[i]))
+        values[i] = 0.;
+      else
+        values[i] = velocity_lifting(indices[i]);
+    }
+    return values;
+  };
+  auto const evaluate = [&](dealii::FEValuesBase<dim> const & fev,
+                            std::vector<double> const &       values,
+                            unsigned int const                q) {
+    dealii::Tensor<1, dim> u;
+    for(unsigned int i = 0; i < values.size(); ++i)
+      u += values[i] * fev[velocities].value(i, q);
+    return u;
+  };
+
+  std::vector<double> const values_cell = get_dof_values(cell);
+
+  // integral of the broken gradient, and of the lifting with the Gauss
+  // quadrature of the lifting
+  fe_values.reinit(cell);
+  dealii::Tensor<2, dim> integral_gradient;
+  for(unsigned int q = 0; q < fe_values.n_quadrature_points; ++q)
+  {
+    dealii::Tensor<2, dim> gradient;
+    for(unsigned int i = 0; i < values_cell.size(); ++i)
+      gradient += values_cell[i] * fe_values[velocities].gradient(i, q);
+    integral_gradient += gradient * fe_values.JxW(q);
+    result[4] += gradient.norm_square() * fe_values.JxW(q);
+  }
+
+  unsigned int const     n_cell_points = dealii::Utilities::pow(n, dim);
+  std::vector<double>    mass_weights(n_cell_points);
+  dealii::Tensor<2, dim> integral_lifting;
+  for(unsigned int q = 0; q < n_cell_points; ++q)
+  {
+    double       weight = 1.;
+    unsigned int qq     = q;
+    for(unsigned int d = 0; d < dim; ++d, qq /= n)
+      weight *= gauss_1d.weight(qq % n);
+    mass_weights[q] = weight * std::abs(geometry.det_jacobian[q]);
+    dealii::Tensor<2, dim> const r(lifting[q]);
+    integral_lifting += r * mass_weights[q];
+    result[3] += r.norm_square() * mass_weights[q];
+  }
+
+  // face integrals
+  dealii::Quadrature<dim - 1> const &  face_quadrature = fe_face_values.get_quadrature();
+  dealii::Tensor<2, dim>               integral_flux;
+  std::vector<dealii::Tensor<2, dim>>  rhs_test(n_cell_points);
+  std::vector<std::array<double, dim>> shape_1d(n);
+  for(unsigned int f = 0; f < 2 * dim; ++f)
+  {
+    fe_face_values.reinit(cell, f);
+    dealii::Quadrature<dim> const unit_points =
+      dealii::QProjector<dim>::project_to_face(dealii::ReferenceCells::get_hypercube<dim>(),
+                                               face_quadrature,
+                                               f,
+                                               cell->combined_face_orientation(f));
+    std::vector<dealii::Point<dim>> const & points = fe_face_values.get_quadrature_points();
+
+    bool const          has_neighbor = cell->has_periodic_neighbor(f) || not cell->at_boundary(f);
+    std::vector<double> values_neighbor;
+    std::vector<unsigned int> match(face_quadrature.size());
+    if(has_neighbor)
+    {
+      bool const is_periodic = cell->has_periodic_neighbor(f);
+      typename dealii::DoFHandler<dim>::cell_iterator const neighbor =
+        is_periodic ? cell->periodic_neighbor(f) : cell->neighbor(f);
+      unsigned int const face_neighbor =
+        is_periodic ? cell->periodic_neighbor_face_no(f) : cell->neighbor_face_no(f);
+      fe_face_values_neighbor.reinit(neighbor, face_neighbor);
+      values_neighbor = get_dof_values(neighbor);
+      std::vector<dealii::Point<dim>> const & points_n =
+        fe_face_values_neighbor.get_quadrature_points();
+      dealii::Tensor<1, dim> shift;
+      for(unsigned int q = 0; q < points.size(); ++q)
+        shift += (points[q] - points_n[q]) / double(points.size());
+      for(unsigned int q = 0; q < points.size(); ++q)
+      {
+        double min_dist = std::numeric_limits<double>::max();
+        for(unsigned int q2 = 0; q2 < points.size(); ++q2)
+          if((points[q] - points_n[q2] - shift).norm() < min_dist)
+          {
+            min_dist = (points[q] - points_n[q2] - shift).norm();
+            match[q] = q2;
+          }
+        AssertThrow(min_dist < 1e-6 * cell->diameter(), dealii::ExcInternalError());
+      }
+    }
+
+    for(unsigned int q = 0; q < face_quadrature.size(); ++q)
+    {
+      dealii::Tensor<1, dim> const u = evaluate(fe_face_values, values_cell, q);
+      dealii::Tensor<1, dim> const u_star =
+        has_neighbor ? 0.5 * (u + evaluate(fe_face_values_neighbor, values_neighbor, match[q])) :
+                       dealii::Tensor<1, dim>();
+      dealii::Tensor<1, dim> const normal = fe_face_values.normal_vector(q);
+      double const                 JxW    = fe_face_values.JxW(q);
+      integral_flux += outer_product(u_star, normal) * JxW;
+      dealii::Tensor<2, dim> const jump = outer_product(u_star - u, normal) * JxW;
+
+      for(unsigned int i = 0; i < n; ++i)
+        for(unsigned int d = 0; d < dim; ++d)
+          shape_1d[i][d] = polynomials_nodal[i].value(unit_points.point(q)[d]);
+      for(unsigned int qc = 0; qc < n_cell_points; ++qc)
+      {
+        double       shape = 1.;
+        unsigned int qq    = qc;
+        for(unsigned int d = 0; d < dim; ++d, qq /= n)
+          shape *= shape_1d[qq % n][d];
+        rhs_test[qc] += shape * jump;
+      }
+    }
+  }
+
+  // identity (1)
+  double const scale = integral_flux.norm() + integral_gradient.norm();
+  if(scale > 0)
+    result[0] =
+      std::max(result[0], (integral_gradient + integral_lifting - integral_flux).norm() / scale);
+
+  // identity (2)
+  for(unsigned int q = 0; q < n_cell_points; ++q)
+  {
+    result[1] =
+      std::max(result[1],
+               (dealii::Tensor<2, dim>(lifting[q]) * mass_weights[q] - rhs_test[q]).norm());
+    result[2] = std::max(result[2], rhs_test[q].norm());
+  }
+}
+
+
+
+template<int dim, typename Number>
+void
 LinePlotCalculatorStatisticsHomogeneous<dim, Number>::do_evaluate(
   VectorType const & velocity,
   VectorType const & pressure,
@@ -1099,6 +1749,7 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::do_evaluate(
   std::vector<double>                                  reference_pressure_local(data.lines.size());
   std::vector<double>                                  dissipation_local(total_length);
   std::vector<double>                                  grid_size_local(total_length);
+  std::vector<double>                                  dissipation_lifted_local(total_length);
 
   // Weighted second moments <x^2>_z (integrated using the same quadrature/Jacobian
   // weight as the mean computed into the `*_local` vectors above, i.e. NOT an unweighted
@@ -1149,6 +1800,51 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::do_evaluate(
   if(dof_handler_pressure.get_fe().dofs_per_vertex > 0)
     pressure.update_ghost_values();
 
+  // Copy the velocity into the vector with ghosts for the lifting. The
+  // locally owned entries of the vector of the Raviart-Thomas operator are
+  // the first ones (the unconstrained DoFs) of the numbering of the
+  // DoFHandler; the constrained entries (homogeneous Dirichlet data, or
+  // periodic faces that are resolved in the indices) are set to zero.
+  std::vector<dealii::Tensor<2, dim, Number>> lifting_on_cell;
+  std::vector<dealii::Tensor<1, dim, Number>> lifting_tmp_neighbor;
+  double                                      max_normal_jump = 0.;
+
+  // on the first sample, check the lifting against an independent
+  // evaluation, see check_lifting_on_cell()
+  std::array<double, 5>                      lifting_check_result = {};
+  std::unique_ptr<dealii::FEValues<dim>>     check_fe_values;
+  std::unique_ptr<dealii::FEFaceValues<dim>> check_fe_face_values, check_fe_face_values_neighbor;
+  if(lifting_is_set_up && not checked_normal_jumps)
+  {
+    unsigned int const n_q = fe_u.degree + 3;
+    check_fe_values =
+      std::make_unique<dealii::FEValues<dim>>(mapping,
+                                              fe_u,
+                                              dealii::QGauss<dim>(n_q),
+                                              dealii::update_values | dealii::update_gradients |
+                                                dealii::update_JxW_values);
+    for(auto * ptr : {&check_fe_face_values, &check_fe_face_values_neighbor})
+      *ptr = std::make_unique<dealii::FEFaceValues<dim>>(mapping,
+                                                         fe_u,
+                                                         dealii::QGauss<dim - 1>(fe_u.degree + 1),
+                                                         dealii::update_values |
+                                                           dealii::update_JxW_values |
+                                                           dealii::update_normal_vectors |
+                                                           dealii::update_quadrature_points);
+  }
+  if(lifting_is_set_up)
+  {
+    unsigned int const n_copy =
+      std::min<unsigned int>(velocity.locally_owned_size(), velocity_lifting.locally_owned_size());
+    std::copy(velocity.begin(), velocity.begin() + n_copy, velocity_lifting.begin());
+    std::fill(velocity_lifting.begin() + n_copy,
+              velocity_lifting.begin() + velocity_lifting.locally_owned_size(),
+              Number(0));
+    for(unsigned int const i : lifting_constrained_owned_dofs)
+      velocity_lifting.local_element(i) = Number(0);
+    velocity_lifting.update_ghost_values();
+  }
+
   unsigned int counter_cells_p   = 0;
   unsigned int counter_all_cells = 0;
   unsigned int counter_line      = 0;
@@ -1196,6 +1892,24 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::do_evaluate(
                     "Dissipation requires QuantitySkinFriction to provide viscosity."));
     }
 
+    bool const use_lifting = need_dissipation && lifting_is_set_up &&
+                             lifting_cell_data[index].size() == cells_and_ref_points[index].size();
+    if(use_lifting)
+    {
+      reference_velocity_on_line.resize(lifting_cell_data[index].size());
+      for(unsigned int j = 0; j < lifting_cell_data[index].size(); ++j)
+      {
+        reference_velocity_on_line[j].resize(dealii::Utilities::pow(n_q_points_1d, dim));
+        read_rt_cell_values(fe_u.degree,
+                            velocity_lifting.begin(),
+                            shape_values_eo_n,
+                            shape_values_eo_t,
+                            lifting_cell_data[index][j].dof_indices,
+                            tmp_array,
+                            reference_velocity_on_line[j]);
+      }
+    }
+
     // Do we want to perform averaging on the cell with tensor product first
     // (leads to small aliasing errors for Reynolds stresses, but is faster),
     // and then perform interpolation from 2D data, or do we rather want to
@@ -1205,8 +1919,26 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::do_evaluate(
 
     if(evaluate_velocity == true)
     {
+      unsigned int cell_index_in_line = 0;
       for(auto const & [cell, point_list] : cells_and_ref_points[index])
       {
+        if(use_lifting)
+          compute_lifting_on_cell(index,
+                                  cell_index_in_line,
+                                  lifting_on_cell,
+                                  lifting_tmp_neighbor,
+                                  tmp_array,
+                                  max_normal_jump);
+        if(use_lifting && check_fe_values)
+          check_lifting_on_cell(index,
+                                cell_index_in_line,
+                                lifting_on_cell,
+                                *check_fe_values,
+                                *check_fe_face_values,
+                                *check_fe_face_values_neighbor,
+                                lifting_check_result);
+        ++cell_index_in_line;
+
         dealii::Tensor<1, dim, Number> * eval_ptr = nullptr;
         if(rt_operator == nullptr)
         {
@@ -1355,10 +2087,11 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::do_evaluate(
           const VectorizedArrayType                            length = det;
           dealii::Tensor<1, dim, VectorizedArrayType>          vel;
           dealii::SymmetricTensor<2, dim, VectorizedArrayType> reynolds;
-          VectorizedArrayType                                  skin_friction    = 0;
-          VectorizedArrayType                                  skin_friction_sq = 0;
-          VectorizedArrayType                                  dissipation      = 0.0;
-          VectorizedArrayType                                  dissipation_sq   = 0.0;
+          VectorizedArrayType                                  skin_friction      = 0;
+          VectorizedArrayType                                  skin_friction_sq   = 0;
+          VectorizedArrayType                                  dissipation        = 0.0;
+          VectorizedArrayType                                  dissipation_sq     = 0.0;
+          VectorizedArrayType                                  dissipation_lifted = 0.0;
           if constexpr(!evaluate_averaging_by_tensor_product)
           {
             if(need_velocity_gradient)
@@ -1411,6 +2144,23 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::do_evaluate(
 
                   dissipation += epsilon_q * JxW;
                   dissipation_sq += epsilon_q * epsilon_q * JxW;
+
+                  if(use_lifting)
+                  {
+                    // lifted gradient G(u) = grad_h u + R(u), see setup_lifting()
+                    dealii::Tensor<2, dim, VectorizedArrayType> const lifting =
+                      dealii::internal::evaluate_tensor_product_value_shapes<
+                        dim - 1,
+                        dealii::Tensor<2, dim, Number>,
+                        VectorizedArrayType>(shapes_2d.data(),
+                                             polynomials_nodal.size(),
+                                             lifting_on_cell.data() + q1 * n_points_in_plane);
+                    dealii::Tensor<2, dim, VectorizedArrayType> const lifted_gradient =
+                      velocity_gradient_interpolated + lifting;
+                    auto const S_lifted = 0.5 * (lifted_gradient + transpose(lifted_gradient));
+                    dissipation_lifted +=
+                      (2.0 * viscosity * scalar_product(S_lifted, S_lifted)) * JxW;
+                  }
                 }
 
                 if(need_skin_friction)
@@ -1513,6 +2263,7 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::do_evaluate(
               else if(quantity->type == QuantityType::Dissipation)
               {
                 dissipation_local[offset_arrays + p] += dissipation[v];
+                dissipation_lifted_local[offset_arrays + p] += dissipation_lifted[v];
                 dissipation_sq_local[offset_arrays + p] += dissipation_sq[v];
 
                 // Grid size only changes if the mesh moves.
@@ -1690,6 +2441,10 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::do_evaluate(
       {
         mpi_sum_at_root(dissipation_local.data() + offset_arrays, n_points_on_line, mpi_comm);
         mpi_sum_at_root(dissipation_sq_local.data() + offset_arrays, n_points_on_line, mpi_comm);
+        if(lifting_is_set_up)
+          mpi_sum_at_root(dissipation_lifted_local.data() + offset_arrays,
+                          n_points_on_line,
+                          mpi_comm);
         if(data.ale_formulation or number_of_samples == 1)
           mpi_sum_at_root(grid_size_local.data() + offset_arrays, n_points_on_line, mpi_comm);
 
@@ -1701,6 +2456,12 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::do_evaluate(
               time_step_size_for_sampling;
             dissipation_last_global[line][p] =
               dissipation_local[offset_arrays + p] / length_local[offset_arrays + p];
+
+            dissipation_lifted_time_integral_global[line][p] +=
+              (dissipation_lifted_local[offset_arrays + p] / length_local[offset_arrays + p]) *
+              time_step_size_for_sampling;
+            dissipation_lifted_last_global[line][p] =
+              dissipation_lifted_local[offset_arrays + p] / length_local[offset_arrays + p];
 
             {
               double const mean = dissipation_last_global[line][p];
@@ -1725,6 +2486,32 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::do_evaluate(
       }
     }
     offset_arrays += n_points_on_line;
+  }
+
+  if(lifting_is_set_up && not checked_normal_jumps)
+  {
+    max_normal_jump = dealii::Utilities::MPI::max(max_normal_jump, mpi_comm);
+    if(dealii::Utilities::MPI::this_mpi_process(mpi_comm) == 0)
+      std::cout << "Line plot statistics: maximal relative jump of normal velocity on faces "
+                << "for lifting: " << max_normal_jump << std::endl;
+    std::array<double, 5> global_result;
+    for(unsigned int i = 0; i < 3; ++i)
+      global_result[i] = dealii::Utilities::MPI::max(lifting_check_result[i], mpi_comm);
+    for(unsigned int i = 3; i < 5; ++i)
+      global_result[i] = dealii::Utilities::MPI::sum(lifting_check_result[i], mpi_comm);
+    if(dealii::Utilities::MPI::this_mpi_process(mpi_comm) == 0)
+      std::cout << "Line plot statistics: lifting check, relative error of "
+                << "int_K (grad u + R) = int_dK u* n: " << global_result[0]
+                << ", relative error of (R, l_q) = <(u*-u) n, l_q>: "
+                << global_result[1] / global_result[2]
+                << ", ||R|| / ||grad_h u|| = " << std::sqrt(global_result[3] / global_result[4])
+                << std::endl;
+    AssertThrow(global_result[1] <= 1e-8 * global_result[2],
+                dealii::ExcMessage("Lifting does not satisfy its definition, wrong face data?"));
+    AssertThrow(max_normal_jump < 1e-6,
+                dealii::ExcMessage("Normal velocity on faces not continuous, wrong face data "
+                                   "for lifting?"));
+    checked_normal_jumps = true;
   }
 
   time_all += timer.wall_time();
@@ -2197,7 +2984,13 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::do_write_output(double con
           f << std::setw(precision + 8) << std::left << "epsilon";
           f << std::setw(precision + 8) << std::left << "epsilon_last";
           f << std::setw(precision + 8) << std::left << "epsilon_variance";
-          f << std::setw(precision + 8) << std::left << "h_e" << std::endl;
+          f << std::setw(precision + 8) << std::left << "h_e";
+          if(lifting_is_set_up)
+          {
+            f << std::setw(precision + 8) << std::left << "epsilon_lifted";
+            f << std::setw(precision + 8) << std::left << "epsilon_lifted_last";
+          }
+          f << std::endl;
 
           // loop over all points
           for(unsigned int p = 0; p < line->n_points; ++p)
@@ -2224,6 +3017,16 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::do_write_output(double con
               << (data.ale_formulation ?
                     grid_size_time_integral_global[line_iterator][p] / accumulated_time :
                     grid_size_time_integral_global[line_iterator][p]);
+
+            // write dissipation computed with lifted gradient, averaged over
+            // time and the last instantaneous value
+            if(lifting_is_set_up)
+            {
+              f << std::setw(precision + 8) << std::left
+                << dissipation_lifted_time_integral_global[line_iterator][p] / accumulated_time;
+              f << std::setw(precision + 8) << std::left
+                << dissipation_lifted_last_global[line_iterator][p];
+            }
 
             f << std::endl;
           }
@@ -2266,6 +3069,9 @@ LinePlotCalculatorStatisticsHomogeneous<dim, Number>::reset_time_integral_data()
                 dealii::SymmetricTensor<2, dim, double>());
       std::fill(dissipation_time_integral_global[line_iterator].begin(),
                 dissipation_time_integral_global[line_iterator].end(),
+                0.0);
+      std::fill(dissipation_lifted_time_integral_global[line_iterator].begin(),
+                dissipation_lifted_time_integral_global[line_iterator].end(),
                 0.0);
       std::fill(grid_size_time_integral_global[line_iterator].begin(),
                 grid_size_time_integral_global[line_iterator].end(),

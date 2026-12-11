@@ -104,7 +104,7 @@ Discontinuous Galerkin finite element discretization:
 
 ... done!
 
-Setup convection-diffusion operator ...
+Set up convection-diffusion operator ...
 
 ... done!
 
@@ -223,7 +223,7 @@ Discontinuous Galerkin finite element discretization:
 
 ... done!
 
-Setup convection-diffusion operator ...
+Set up convection-diffusion operator ...
 
 ... done!
 
@@ -342,7 +342,7 @@ Discontinuous Galerkin finite element discretization:
 
 ... done!
 
-Setup convection-diffusion operator ...
+Set up convection-diffusion operator ...
 
 ... done!
 
@@ -461,7 +461,7 @@ Discontinuous Galerkin finite element discretization:
 
 ... done!
 
-Setup convection-diffusion operator ...
+Set up convection-diffusion operator ...
 
 ... done!
 
@@ -580,7 +580,7 @@ Discontinuous Galerkin finite element discretization:
 
 ... done!
 
-Setup convection-diffusion operator ...
+Set up convection-diffusion operator ...
 
 ... done!
 

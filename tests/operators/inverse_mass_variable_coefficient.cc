@@ -242,7 +242,7 @@ Projector<dim, n_components>::setup()
 
   pcout << "  Number of degrees of freedom: " << dof_handler.n_dofs() << "\n";
 
-  // Setup vector.
+  // Set up vector.
   vector.reinit(dof_handler.locally_owned_dofs(), mpi_comm);
 }
 
@@ -250,7 +250,7 @@ template<int dim, int n_components>
 void
 Projector<dim, n_components>::compute(bool const consider_inverse_coefficient)
 {
-  // Setup MatrixFree.
+  // Set up MatrixFree.
   using Number = typename VectorType::value_type;
   MatrixFreeData<dim, Number> matrix_free_data;
 
@@ -291,7 +291,7 @@ Projector<dim, n_components>::compute(bool const consider_inverse_coefficient)
                         vector,
                         false /* no zeroing of dst vector */);
 
-  // Setup a `MassOperator` with a variable coefficient.
+  // Set up a `MassOperator` with a variable coefficient.
   MassOperatorData<dim, Number> mass_operator_data;
   mass_operator_data.coefficient_is_variable      = true;
   mass_operator_data.variable_coefficients        = &variable_coefficients;
@@ -300,7 +300,7 @@ Projector<dim, n_components>::compute(bool const consider_inverse_coefficient)
   MassOperator<dim, n_components, Number> mass_operator;
   mass_operator.initialize(matrix_free, empty_constraints, mass_operator_data);
 
-  // Setup an `InverseMassOperator` with a variable coefficient.
+  // Set up an `InverseMassOperator` with a variable coefficient.
   InverseMassOperatorData<Number> inverse_mass_operator_data;
   inverse_mass_operator_data.dof_index                    = 0;
   inverse_mass_operator_data.quad_index                   = 0;
@@ -317,7 +317,7 @@ Projector<dim, n_components>::compute(bool const consider_inverse_coefficient)
   InverseMassOperator<dim, n_components, Number> inverse_mass_operator;
   inverse_mass_operator.initialize(matrix_free, inverse_mass_operator_data, &empty_constraints);
 
-  // Setup a vector with random values and copy to reference.
+  // Set up a vector with random values and copy to reference.
   vector = 0;
   for(unsigned int i = 0; i < vector.locally_owned_size(); ++i)
   {

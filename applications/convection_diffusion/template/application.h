@@ -22,7 +22,7 @@
 #ifndef APPLICATIONS_CONVECTION_DIFFUSION_TEST_CASES_TEMPLATE_APPLICATION_H_
 #define APPLICATIONS_CONVECTION_DIFFUSION_TEST_CASES_TEMPLATE_APPLICATION_H_
 
-// template that shows how to setup a new application
+// template that shows how to set up a new application
 
 namespace ExaDG
 {

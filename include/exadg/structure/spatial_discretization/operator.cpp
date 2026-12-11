@@ -365,7 +365,7 @@ Operator<dim, Number>::setup_operators()
                                    &affine_constraints_periodicity_and_hanging_nodes_scalar);
   }
 
-  // setup rhs operator
+  // set up rhs operator
   BodyForceData<dim> body_force_data;
   body_force_data.dof_index  = get_dof_index();
   body_force_data.quad_index = get_quad_index();
@@ -434,7 +434,7 @@ void
 Operator<dim, Number>::setup(std::shared_ptr<dealii::MatrixFree<dim, Number> const> matrix_free_in,
                              std::shared_ptr<MatrixFreeData<dim, Number> const> matrix_free_data_in)
 {
-  pcout << std::endl << "Setup elasticity operator ..." << std::endl;
+  pcout << std::endl << "Set up elasticity operator ..." << std::endl;
 
   matrix_free      = matrix_free_in;
   matrix_free_data = matrix_free_data_in;

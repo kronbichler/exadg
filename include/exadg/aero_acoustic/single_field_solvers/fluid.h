@@ -56,7 +56,7 @@ public:
         MPI_Comm const                                                   mpi_comm,
         bool const                                                       is_test)
   {
-    // setup application
+    // set up application
     application->setup(grid, mapping, multigrid_mappings);
 
     // initialize pde_operator
@@ -69,14 +69,14 @@ public:
                                                        "fluid",
                                                        mpi_comm);
 
-    // setup Navier-Stokes operator
+    // set up Navier-Stokes operator
     pde_operator->setup();
 
-    // setup postprocessor
+    // set up postprocessor
     postprocessor = application->create_postprocessor();
     postprocessor->setup(*pde_operator);
 
-    // setup time integrator before calling setup_solvers (this is necessary since the setup
+    // set up time integrator before calling setup_solvers (this is necessary since the setup
     // of the solvers depends on quantities such as the time_step_size or gamma0!)
     AssertThrow(application->get_parameters().solver_type == IncNS::SolverType::Unsteady,
                 dealii::ExcMessage("Invalid parameter in context of fluid-structure interaction."));

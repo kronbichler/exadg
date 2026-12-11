@@ -152,11 +152,11 @@ Velocity and pressure:
 
 ... done!
 
-Setup incompressible Navier-Stokes operator ...
+Set up incompressible Navier-Stokes operator ...
 
 ... done!
 
-Setup Multistep time integrator ...
+Set up Multistep time integrator ...
 
 Calculation of time step size according to CFL condition:
 

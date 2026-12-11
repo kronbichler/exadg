@@ -61,7 +61,7 @@ public:
       pcout(std::cout, dealii::Utilities::MPI::this_mpi_process(mpi_comm) == 0),
       iterations({0, 0})
   {
-    // create and setup PDE operator
+    // create and set up PDE operator
     pde_operator =
       std::make_shared<Poisson::Operator<dim, dim, Number>>(grid,
                                                             mapping_undeformed,

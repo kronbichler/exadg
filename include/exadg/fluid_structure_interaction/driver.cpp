@@ -59,7 +59,7 @@ Driver<dim, Number>::setup()
 
   pcout << std::endl << "Setting up fluid-structure interaction solver:" << std::endl;
 
-  // setup structure
+  // set up structure
   {
     dealii::Timer timer_local;
 
@@ -68,7 +68,7 @@ Driver<dim, Number>::setup()
     timer_tree.insert({"FSI", "Setup", "Structure"}, timer_local.wall_time());
   }
 
-  // setup fluid
+  // set up fluid
   {
     dealii::Timer timer_local;
 
@@ -93,7 +93,7 @@ Driver<dim, Number>::setup_interface_coupling()
     dealii::Timer timer_local;
     timer_local.restart();
 
-    pcout << std::endl << "Setup interface coupling structure -> ALE ..." << std::endl;
+    pcout << std::endl << "Set up interface coupling structure -> ALE ..." << std::endl;
 
     auto const & tria       = structure->pde_operator->get_dof_handler().get_triangulation();
     auto const boundary_ids = application->structure->get_boundary_descriptor()->neumann_cached_bc;
@@ -141,7 +141,7 @@ Driver<dim, Number>::setup_interface_coupling()
     dealii::Timer timer_local;
     timer_local.restart();
 
-    pcout << std::endl << "Setup interface coupling structure -> fluid ..." << std::endl;
+    pcout << std::endl << "Set up interface coupling structure -> fluid ..." << std::endl;
 
     auto const & tria       = structure->pde_operator->get_dof_handler().get_triangulation();
     auto const boundary_ids = application->structure->get_boundary_descriptor()->neumann_cached_bc;
@@ -164,7 +164,7 @@ Driver<dim, Number>::setup_interface_coupling()
     dealii::Timer timer_local;
     timer_local.restart();
 
-    pcout << std::endl << "Setup interface coupling fluid -> structure ..." << std::endl;
+    pcout << std::endl << "Set up interface coupling fluid -> structure ..." << std::endl;
 
     auto const & tria = fluid->pde_operator->get_dof_handler_u().get_triangulation();
     auto const   boundary_ids =

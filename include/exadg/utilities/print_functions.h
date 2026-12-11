@@ -107,7 +107,7 @@ template<>
 inline void
 print_value(dealii::ConditionalOStream const & pcout, double const value)
 {
-  pcout << std::scientific << std::setprecision(4) << value << std::endl;
+  pcout << std::defaultfloat << std::setprecision(4) << value << std::endl;
 }
 
 inline std::string

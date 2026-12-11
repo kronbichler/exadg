@@ -104,7 +104,7 @@ OperatorCoupled<dim, Number>::setup_solver_coupled()
                                                compute_performance_metrics,
                                                compute_eigenvalues);
 
-  // setup Newton solver
+  // set up Newton solver
   if(this->param.nonlinear_problem_has_to_be_solved())
   {
     nonlinear_operator.initialize(*this);

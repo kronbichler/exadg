@@ -116,7 +116,7 @@ main(int argc, char ** argv)
     {
       // clang-format off
       std::cout << "To run the program, use:      ./throughput input_file" << std::endl
-                << "To setup the input file, use: ./throughput input_file --help" << std::endl;
+                << "To set up the input file, use: ./throughput input_file --help" << std::endl;
       // clang-format on
     }
 

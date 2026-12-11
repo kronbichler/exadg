@@ -329,7 +329,7 @@ GridToGridProjector<dim, n_components>::setup()
         << "    SOURCE: " << dof_handler_source.n_dofs() << "\n"
         << "            " << dof_handler_source_continuous.n_dofs() << " (continuous)\n";
 
-  // Setup/fill vectors.
+  // Set up/fill vectors.
   {
     dealii::IndexSet const rel_dofs =
       dealii::DoFTools::extract_locally_relevant_dofs(dof_handler_target);

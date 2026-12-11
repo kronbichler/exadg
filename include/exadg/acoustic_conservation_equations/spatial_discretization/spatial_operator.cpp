@@ -146,7 +146,7 @@ SpatialOperator<dim, Number>::setup(
   std::shared_ptr<MatrixFreeData<dim, Number> const>     matrix_free_data_in)
 {
   pcout << std::endl
-        << "Setup acoustic conservation equations operator ..." << std::endl
+        << "Set up acoustic conservation equations operator ..." << std::endl
         << std::flush;
 
   // MatrixFree
@@ -341,7 +341,7 @@ SpatialOperator<dim, Number>::deserialize_vectors(
 
   if(param.restart_data.discretization_identical)
   {
-    // DoFHandlers need to be setup with `checkpoint_triangulation`, otherwise
+    // DoFHandlers need to be set up with `checkpoint_triangulation`, otherwise
     // they are identical. We can simply copy the vector contents.
     load_vectors(checkpoint_vectors, checkpoint_dof_handlers);
     for(unsigned int i = 0; i < block_vectors.size(); ++i)

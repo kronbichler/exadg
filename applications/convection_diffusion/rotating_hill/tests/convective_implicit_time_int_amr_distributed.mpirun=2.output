@@ -111,11 +111,11 @@ Discontinuous Galerkin finite element discretization:
 
 ... done!
 
-Setup convection-diffusion operator ...
+Set up convection-diffusion operator ...
 
 ... done!
 
-Setup Multistep time integrator ...
+Set up Multistep time integrator ...
 
 Calculation of time step size according to CFL condition:
 
