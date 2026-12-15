@@ -5,19 +5,24 @@
         "IsTest": "false"
     },
     "SpatialResolution": {
-        "DegreeMin": "2",
-        "DegreeMax": "2",
-        "RefineSpaceMin": "0",
-        "RefineSpaceMax": "4"
+        "DegreeMin": "5",
+        "DegreeMax": "5",
+        "RefineSpaceMin": "2",
+        "RefineSpaceMax": "3"
     },
     "TemporalResolution": {
         "RefineTimeMin": "0",
         "RefineTimeMax": "0"
     },
     "Application": {
-        "UseManufacturedSolution": "true",
-        "ConsiderBoxDistort": "true",
-        "ConsiderMapping": "false",
+        "ConvergenceStudy": "true",
+        "TemporalConvergenceStudy": "false",
+        "FlattenHill": "true",
+        "ConsiderBoxDistort": "false",
+        "ConsiderMapping": "true",
+        "GridDeformationType": "GradedMeshOptimizationShift",
+        "GridStretchFactor": "2.0",
+        "CoarseMeshRefinements": "4,3,3",
         "TriangulationType": "Distributed",
         "ReadRestart": "false",
         "WriteRestart": "false",
@@ -26,17 +31,16 @@
         "TemporalDiscretization": "BDFConsistentSplittingExtruded",
         "SpatialDiscretization": "HDIV",
         "Inviscid": "false",
-        "ReynoldsNumber": "1.0",
-        "EndTime": "0.1",
-        "GridStretchFactor": "2.0",
+        "ReynoldsNumber": "19000",
+        "EndTime": "0.05",
         "CalculateStatistics": "false",
         "SampleStartTime": "0",
         "SampleEveryTimeSteps": "1",
         "PointsPerLine": "400",
-        "CoarseMeshRefinements": "4,3,2"
+        "CFL": "0.2"
     },
     "Output": {
-        "OutputDirectory": "output/",
+        "OutputDirectory": "output_spatial_convergence/",
         "OutputName": "flow",
         "WriteOutput": "false"
     }

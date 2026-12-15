@@ -420,7 +420,28 @@ public:
     {
       prm.add_parameter("ConvergenceStudy",
                         convergence_study,
-                        "Use a manufactured solution to compute errors in the box domain.",
+                        "Use a manufactured solution to compute errors, on the box grid or on "
+                        "the flattened hill mesh (FlattenHill = true).",
+                        dealii::Patterns::Bool());
+      prm.add_parameter("TemporalConvergenceStudy",
+                        temporal_convergence_study,
+                        "Convergence study in time (requires ConvergenceStudy = true): "
+                        "constant time step TimeStepSize, refined by RefineTime, and a "
+                        "manufactured solution with a period equal to EndTime. Otherwise, a "
+                        "spatial study with a solution almost constant in time.",
+                        dealii::Patterns::Bool());
+      prm.add_parameter("TimeStepSize",
+                        time_step_size_multiples,
+                        "Time step size of the temporal convergence study in multiples of "
+                        "the flow-through time, before refinement by RefineTime.",
+                        dealii::Patterns::Double(0.0));
+      prm.add_parameter("FlattenHill",
+                        flatten_hill,
+                        "Remove the hill from the wall but keep the element distribution of "
+                        "the hill mesh (GridDeformationType, GridStretchFactor, "
+                        "CoarseMeshRefinements), i.e., a channel with the curved cells of the "
+                        "production mesh and walls at y = H and y = H + 2.036 H, where the "
+                        "manufactured solution fulfills the no-slip condition.",
                         dealii::Patterns::Bool());
       prm.add_parameter("ConsiderBoxDistort",
                         consider_box_distort,
@@ -473,6 +494,10 @@ public:
                         "Preconditioner within the Chebyshev smoother on the DG level of the "
                         "pressure multigrid: PointJacobi or BlockJacobi (fast diagonalization "
                         "on a Cartesian surrogate of each cell), only for the extruded schemes");
+      prm.add_parameter("IPFactorViscous",
+                        ip_factor_viscous,
+                        "Factor of the interior penalty parameter of the viscous term.",
+                        dealii::Patterns::Double(0.0));
       prm.add_parameter("Inviscid",
                         inviscid,
                         "Consider inviscid flow, i.e., zero viscosity.",
@@ -560,8 +585,18 @@ private:
     // read from the input file
     viscosity = inviscid ? 0.0 : bulk_velocity * height_hill / Re;
 
+    AssertThrow(convergence_study or not temporal_convergence_study,
+                dealii::ExcMessage("TemporalConvergenceStudy requires ConvergenceStudy = true."));
+    AssertThrow(convergence_study or not flatten_hill,
+                dealii::ExcMessage("FlattenHill is meant for ConvergenceStudy = true."));
+
     // depend on values defined in input file
-    end_time          = temporal_convergence_study ? 0.1 : end_time_multiples * flow_through_time;
+    end_time          = end_time_multiples * flow_through_time;
+
+    // Spatial study: the manufactured solution changes little over the short simulated
+    // interval, such that the error is dominated by the spatial discretization. Temporal study:
+    // one period over the simulated interval.
+    time_period = temporal_convergence_study ? end_time : 2.0 * dealii::numbers::PI;
     sample_start_time = double(sample_start_time_multiples) * flow_through_time;
     restart_interval_time = restart_interval_time * flow_through_time;
 
@@ -628,7 +663,7 @@ private:
     this->param.cfl                             = cfl;
     this->param.max_number_of_time_steps        = max_time_steps;
     this->param.cfl_exponent_fe_degree_velocity = 1.5;
-    this->param.time_step_size                  = 1.0e-4;
+    this->param.time_step_size                  = time_step_size_multiples * flow_through_time;
     this->param.order_time_integrator           = 3;
     this->param.start_with_low_order            = read_restart ? false : true;
 
@@ -649,6 +684,14 @@ private:
 
     // viscous term
     this->param.IP_formulation_viscous = InteriorPenaltyFormulation::SIPG;
+    this->param.IP_factor_viscous      = ip_factor_viscous;
+
+    // pressure level: ApplyZeroMeanValue subtracts the arithmetic mean of the degrees of freedom,
+    // which differs from the integral mean on the graded hill mesh, such that the pressure error
+    // would level off at a constant offset independent of the resolution. Compare like with like
+    // by matching the same discrete mean of the interpolated analytical pressure.
+    if(convergence_study)
+      this->param.adjust_pressure_level = AdjustPressureLevel::ApplyAnalyticalMeanValue;
 
     // velocity pressure coupling terms
     this->param.gradp_formulation = FormulationPressureGradientTerm::Weak;
@@ -1237,9 +1280,14 @@ private:
   {
     if(convergence_study)
     {
-      AssertThrow(convergence_study == true and consider_mapping == false,
-                  dealii::ExcMessage("Manufactured solution is defined on the box grid, "
-                                     "cannot consider mapping to periodic hill."));
+      // The manufactured solution vanishes at y = H and y = H + 2.036 H only, i.e., on the box
+      // grid or on the mapped hill mesh with the hill removed. The no-slip condition of the
+      // production runs (homogeneous Dirichlet, the only option of the extruded H(div) solver)
+      // then holds exactly.
+      AssertThrow(not consider_mapping or flatten_hill,
+                  dealii::ExcMessage("Manufactured solution is defined on the box grid or the "
+                                     "flattened hill mesh (FlattenHill = true), cannot consider "
+                                     "the mapping to the periodic hill."));
 
       this->field_functions->initial_solution_velocity.reset(new ManufacturedSolutionVelocity<dim>(
         height_channel_at_hill_top, length_channel, y_shift, time_period));
@@ -1635,18 +1683,21 @@ private:
                                                              length_channel,
                                                              height_channel_at_hill_top,
                                                              grid_stretch_factor,
-                                                             /* manual_trafo */ false);
+                                                             /* manual_trafo */ false,
+                                                             flatten_hill ? 0.0 : 1.0);
     else if(grid_deformation_type == GridDeformationType::GradedMeshManualShift)
       return std::make_shared<PeriodicHillManifoldTanh<dim>>(height_hill,
                                                              length_channel,
                                                              height_channel_at_hill_top,
                                                              grid_stretch_factor,
-                                                             /* manual_trafo */ true);
+                                                             /* manual_trafo */ true,
+                                                             flatten_hill ? 0.0 : 1.0);
     else if(grid_deformation_type == GridDeformationType::GradedMeshOptimizationShift)
       return std::make_shared<PeriodicHillManifoldOptimizedMesh<dim>>(height_hill,
                                                                       length_channel,
                                                                       height_channel_at_hill_top,
-                                                                      grid_stretch_factor);
+                                                                      grid_stretch_factor,
+                                                                      flatten_hill ? 0.0 : 1.0);
     else
       AssertThrow(false, dealii::ExcMessage("Unknown mesh deformation type for manifold."));
 
@@ -1678,11 +1729,15 @@ private:
   // Activates manufactured solution case on undeformed box grid to compute errors.
   bool convergence_study = false; // read from input file
 
-  // For temporal convergence studies, we increase the frequency to increase the temporal error.
-  static bool constexpr spatial_convergence_study = true;
-  bool temporal_convergence_study = convergence_study and not spatial_convergence_study;
-  static double constexpr time_period =
-    2.0 * dealii::numbers::PI * (spatial_convergence_study ? 1.0 : 1e-4);
+  // Temporal instead of spatial convergence study, read from input file. The period of the
+  // manufactured solution is set in parse_parameters(): one period over the simulated interval
+  // for temporal studies, 2 pi (i.e., almost constant over the short interval) otherwise.
+  bool   temporal_convergence_study = false;
+  double time_period                = 2.0 * dealii::numbers::PI;
+  double time_step_size_multiples   = 1.0e-4 / (length_channel / 5.6218);
+
+  // Remove the hill but keep the element distribution of the hill mesh, read from input file.
+  bool flatten_hill = false;
 
   static double constexpr bulk_velocity = 5.6218;
   double target_flow_rate = bulk_velocity * width_channel * height_channel_at_hill_top;
@@ -1697,7 +1752,7 @@ private:
   // start and end time
   double const start_time         = 0.0;
   double       end_time_multiples = 10.0;
-  double       end_time = temporal_convergence_study ? 0.1 : end_time_multiples * flow_through_time;
+  double       end_time           = end_time_multiples * flow_through_time;
 
   double wall_time_limit = std::numeric_limits<double>::max();
 
@@ -1721,6 +1776,9 @@ private:
   LinearSolver           momentum_solver_type    = LinearSolver::CG;
 
   PreconditionerSmoother pressure_smoother_preconditioner = PreconditionerSmoother::BlockJacobi;
+
+  // factor of the interior penalty parameter of the viscous term
+  double ip_factor_viscous = 1.0;
 
   // relative solver tolerances, 0 selects the default
   double rel_tol_pressure_poisson = 0.0;

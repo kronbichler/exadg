@@ -101,13 +101,15 @@ public:
                            const double LENGTH,
                            const double HEIGHT,
                            const double GRID_STRETCH_FAC,
-                           const bool   apply_manual_deformation)
+                           const bool   apply_manual_deformation,
+                           const double HILL_SCALE = 1.0)
     : dealii::ChartManifold<dim>(),
       H(H),
       LENGTH(LENGTH),
       HEIGHT(HEIGHT),
       GRID_STRETCH_FAC(GRID_STRETCH_FAC),
-      apply_manual_deformation(apply_manual_deformation)
+      apply_manual_deformation(apply_manual_deformation),
+      HILL_SCALE(HILL_SCALE)
   {
     // Assume we have a slope of -2 (the actual slope extremum is around
     // -0.86, but due to resolution requirements near the hill top choose a
@@ -208,7 +210,7 @@ public:
 
     dealii::Point<dim> xi_bottom;
     xi_bottom[0] = xi_0;
-    xi_bottom[1] = H + f(xi_0, H, LENGTH);
+    xi_bottom[1] = H + HILL_SCALE * f(xi_0, H, LENGTH);
     if(dim > 2)
       xi_bottom[2] = xi[2];
 
@@ -228,7 +230,7 @@ public:
   clone() const final
   {
     return std::make_unique<PeriodicHillManifoldTanh<dim>>(
-      H, LENGTH, HEIGHT, GRID_STRETCH_FAC, apply_manual_deformation);
+      H, LENGTH, HEIGHT, GRID_STRETCH_FAC, apply_manual_deformation, HILL_SCALE);
   }
 
   double
@@ -274,6 +276,7 @@ public:
 private:
   const double          H, LENGTH, HEIGHT, GRID_STRETCH_FAC;
   const bool            apply_manual_deformation;
+  const double          HILL_SCALE;
   std::array<double, 4> x_transition_points;
   std::array<double, 4> x_transition_values;
 };
@@ -305,12 +308,14 @@ public:
   PeriodicHillManifoldOptimizedMesh(const double H,
                                     const double LENGTH,
                                     const double HEIGHT,
-                                    const double GRID_STRETCH_FAC)
+                                    const double GRID_STRETCH_FAC,
+                                    const double HILL_SCALE = 1.0)
     : dealii::ChartManifold<dim>(),
       H(H),
       LENGTH(LENGTH),
       HEIGHT(HEIGHT),
       GRID_STRETCH_FAC(GRID_STRETCH_FAC),
+      HILL_SCALE(HILL_SCALE),
       INVERSE_LENGTH(1.0 / LENGTH),
       INVERSE_HEIGHT(1.0 / HEIGHT),
       tanh_gamma(std::tanh(GRID_STRETCH_FAC)),
@@ -439,7 +444,7 @@ public:
         coeffs.data(), {}, shapes.data(), 0, dummy);
 
     xi[0] = LENGTH * 0.5 * val[0] + (left_panel ? 0. : LENGTH * 0.5);
-    xi[1] = (1.0 - val[1]) * (H + f(xi[0], H, LENGTH)) + val[1] * (H + HEIGHT);
+    xi[1] = (1.0 - val[1]) * (H + HILL_SCALE * f(xi[0], H, LENGTH)) + val[1] * (H + HEIGHT);
     return xi;
   }
 
@@ -453,10 +458,8 @@ public:
   std::unique_ptr<dealii::Manifold<dim>>
   clone() const final
   {
-    return std::make_unique<PeriodicHillManifoldOptimizedMesh<dim>>(H,
-                                                                    LENGTH,
-                                                                    HEIGHT,
-                                                                    GRID_STRETCH_FAC);
+    return std::make_unique<PeriodicHillManifoldOptimizedMesh<dim>>(
+      H, LENGTH, HEIGHT, GRID_STRETCH_FAC, HILL_SCALE);
   }
 
   double
@@ -476,7 +479,7 @@ public:
   }
 
 private:
-  const double H, LENGTH, HEIGHT, GRID_STRETCH_FAC, INVERSE_LENGTH, INVERSE_HEIGHT;
+  const double H, LENGTH, HEIGHT, GRID_STRETCH_FAC, HILL_SCALE, INVERSE_LENGTH, INVERSE_HEIGHT;
   const double tanh_gamma;
   const double deriv_tanh_gamma;
   std::array<std::vector<dealii::Tensor<1, 2>>, 2>     interpolation_points;

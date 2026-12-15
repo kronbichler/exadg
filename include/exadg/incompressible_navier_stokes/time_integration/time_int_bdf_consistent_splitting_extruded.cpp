@@ -564,8 +564,9 @@ TimeIntBDFConsistentSplittingExtruded<dim, Number>::allocate_vectors()
   for(unsigned int i = 0; i < pressure_matvec.size(); ++i)
     poisson_preconditioner->get_dg_matrix().initialize_dof_vector(pressure_matvec[i]);
 
-  this->pcout << "Setup time RT operator data structures: " << timer.wall_time() << " s"
-              << std::endl;
+  if(not this->is_test)
+    this->pcout << "Setup time RT operator data structures: " << timer.wall_time() << " s"
+                << std::endl;
 }
 
 template<int dim, typename Number>
