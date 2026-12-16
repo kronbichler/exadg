@@ -1,0 +1,47 @@
+{
+    "General": {
+        "Precision": "double",
+        "Dim": "3",
+        "IsTest": "true"
+    },
+    "SpatialResolution": {
+        "DegreeMin": "3",
+        "DegreeMax": "3",
+        "RefineSpaceMin": "2",
+        "RefineSpaceMax": "3"
+    },
+    "TemporalResolution": {
+        "RefineTimeMin": "0",
+        "RefineTimeMax": "0"
+    },
+    "Application": {
+        "ConvergenceStudy": "true",
+        "TemporalConvergenceStudy": "false",
+        "FlattenHill": "true",
+        "ConsiderBoxDistort": "false",
+        "ConsiderMapping": "true",
+        "GridDeformationType": "GradedMeshOptimizationShift",
+        "GridStretchFactor": "2.0",
+        "CoarseMeshRefinements": "4,3,3",
+        "TriangulationType": "Distributed",
+        "ReadRestart": "false",
+        "WriteRestart": "false",
+        "RestartDirectory": "./dummy/",
+        "RestartIntervalTime": "0.8",
+        "TemporalDiscretization": "BDFConsistentSplittingExtruded",
+        "SpatialDiscretization": "HDIV",
+        "Inviscid": "false",
+        "ReynoldsNumber": "19000",
+        "EndTime": "0.005",
+        "CalculateStatistics": "false",
+        "SampleStartTime": "0",
+        "SampleEveryTimeSteps": "1",
+        "PointsPerLine": "400",
+        "CFL": "0.2"
+    },
+    "Output": {
+        "OutputDirectory": "output_test_flat_hill/",
+        "OutputName": "flow",
+        "WriteOutput": "false"
+    }
+}

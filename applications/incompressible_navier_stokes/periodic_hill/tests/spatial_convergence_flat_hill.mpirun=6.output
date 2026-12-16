@@ -1,0 +1,569 @@
+
+
+
+________________________________________________________________________________
+                                                                                
+                ////////                      ///////   ////////                
+                ///                           ///  ///  ///                     
+                //////    ///  ///  ///////   ///  ///  /// ////                
+                ///         ////    //   //   ///  ///  ///  ///                
+                ////////  ///  ///  ///////// ///////   ////////                
+                                                                                
+               High-Order Discontinuous Galerkin for the Exa-Scale              
+________________________________________________________________________________
+
+
+MPI info:
+
+  Number of processes:                       6
+
+Setting up incompressible Navier-Stokes solver:
+
+List of parameters:
+
+Mathematical model:
+  Problem type:                              Unsteady
+  Equation type:                             NavierStokes
+  Formulation of viscous term:               LaplaceFormulation
+  Formulation of convective term:            ConvectiveFormulation
+  Outflow BC for convective term:            false
+  Right-hand side:                           true
+  Boussinesq term:                           false
+  Boussinesq - dynamic part only:            false
+  Use ALE formulation:                       false
+
+Physical quantities:
+  Start time:                                0
+  End time:                                  0.0002241
+  Viscosity:                                 8.285e-06
+  Density:                                   1
+
+Temporal discretization:
+  Temporal discretization method:            BDFConsistentSplittingExtruded
+  Calculation of time step size:             CFL
+  Adaptive time stepping:                    true
+  CFL number:                                0.2
+  Adaptive time stepping limiting factor:    1.2
+  Maximum allowable time step size:          1.798e+308
+  Type of CFL condition:                     VelocityNorm
+  Maximum number of time steps:              2147483647
+  Temporal refinements:                      0
+  Order of time integration scheme:          3
+  Start with low order method:               true
+  Treatment of convective term:              Explicit
+  Solver information:
+  Interval physical time:                    0.004483
+  Interval wall time:                        1.798e+308
+  Interval time steps:                       4294967295
+  Restarted simulation:                      false
+  Restart:
+  Write restart:                             false
+
+Spatial discretization:
+  Triangulation type:                        Distributed
+  Element type:                              Hypercube
+  Number of global refinements:              2
+  Create coarse triangulations:              false
+  Mapping degree:                            3
+  FE space:                                  HDIV
+  Polynomial degree velocity (normal):       3
+  Polynomial degree velocity (tangential):   2
+  Polynomial degree pressure:                MixedOrder
+  Convective term - Upwind factor:           1
+  Convective term - Type of Dirichlet BC's:  Direct
+  Viscous term - IP formulation:             SIPG
+  Viscous term - IP factor:                  1
+  Grad(p) - integration by parts:            true
+  Grad(p) - formulation:                     Weak
+  Grad(p) - use boundary data:               true
+  Div(u) . integration by parts:             true
+  Div(u) - formulation:                      Weak
+  Div(u) - use boundary data:                true
+  Adjust pressure level (if undefined):      ApplyAnalyticalMeanValue
+  Use divergence penalty term:               false
+  Use continuity penalty term:               false
+
+Turbulence:
+  Use turbulence model:                      false
+
+Rheology:
+  Use generalized Newtonian model:           false
+
+Numerical parameters:
+  Block Jacobi matrix-free:                  false
+  Use cell-based face loops:                 false
+  Quadrature rule linearization:             Overintegration32k
+
+Consistent splitting scheme:
+  Apply Leray projection in the PPE
+  Order of extrapolation ...
+   ...convective terms in pressure rhs:      2
+   ... of viscous term in pressure NBC:      2
+
+  Pressure Poisson equation (PPE):
+  interior penalty factor:                   1
+  Solver:                                    CG
+  Maximum number of iterations:              1000
+  Absolute solver tolerance:                 1e-18
+  Relative solver tolerance:                 1e-09
+  Preconditioner:                            Multigrid
+  Update preconditioner pressure step:       false
+  Multigrid type:                            cphMG
+  p-sequence:                                Bisect
+  Min degree matrix-free:                    1
+  Smoother:                                  Chebyshev
+  Preconditioner smoother:                   BlockJacobi
+  Iterations smoother:                       5
+  Smoothing range:                           20
+  Iterations eigenvalue estimation:          20
+  Coarse grid solver:                        Chebyshev
+  Coarse grid preconditioner:                PointJacobi
+  Maximum number of iterations:              10000
+  Absolute solver tolerance:                 1e-12
+  Relative solver tolerance:                 0.001
+  Maximum size of Krylov space:              30
+
+  Projection step:
+
+  Momentum step:
+  Linear solver:
+  Solver:                                    CG
+  Maximum number of iterations:              1000
+  Absolute solver tolerance:                 1e-18
+  Relative solver tolerance:                 1e-09
+  Preconditioner:                            PointJacobi
+  Update of preconditioner:                  false
+
+Solver settings for extruded meshes:
+  Pressure Gauss basis:                      false
+  Fused momentum rhs:                        true
+  Check fused momentum rhs:                  false
+  Momentum rhs norm interval:                16
+  Momentum CG switch / Chebyshev cap:        true / 1.5
+  Initial guess diagnostic interval:         0
+  MG cycle diagnostic interval:              0
+  MG barrier level (post-smoothing):         -1
+  MG skew sample interval:                   0
+  Extrapolation diagnostic interval/window:  0 / 100 / dump 0
+  RT shared memory:                          true
+  Chebyshev kind DG / FE:                    first / first
+  Chebyshev degree DG (0 = default):         0
+  Chebyshev degree FE / linear / FE block:   5 / 3 / 3
+  Smoothing range DG (0 = default) / FE:     0 / 20
+  Eigenvalue factor:                         1.05
+  DG block iterations:                       0
+  FE smoother preconditioner:                PointJacobi
+  FE block from scratch:                     false
+  FE block hanging levels / correction:      false / false
+  FE patch layout:                           false
+  FE eliminate constraints:                  true
+  FE overlap split:                          0.5
+  FE MPI progress interval:                  16
+  FE loop order numbering:                   false
+  FE shared memory:                          false
+  Fused residual restriction / check:        true / false
+  Fused DG prolongation / check:             true / false
+  DG prolongation lane-wise / look-ahead:    false / 2
+  Benchmark DG prolongation:                 0
+  Transfer shared memory / barrier / ranks:  true / false / 0
+  Coarse partition dry run:                  false
+  Coarse partitioning:                       P4est
+  Coarse min DoFs per rank / max fan-in:     0 / 8
+
+Generating grid for 3-dimensional problem:
+
+  Max. number of refinements:                2
+  Number of cells:                           2304
+
+Construct incompressible Navier-Stokes operator ...
+Velocity:
+  degree of 1D polynomials (normal):         3
+  degree of 1D polynomials (tangential):     2
+  number of dofs per cell:                   108
+  number of dofs (total):                    191376
+Pressure:
+  degree of 1D polynomials:                  2
+  number of dofs per cell:                   27
+  number of dofs (total):                    62208
+Velocity and pressure:
+  number of dofs per cell:                   135
+  number of dofs (total):                    253584
+
+... done!
+
+Set up incompressible Navier-Stokes operator without dealii::MatrixFree operators ...
+
+... done!
+
+Set up Multistep time integrator ...
+
+Calculation of time step size according to CFL condition:
+
+  CFL:                                       0.2
+  Time step size (global):                   4.051e-06
+  Time step size (adaptive):                 4.051e-06
+
+... done!
+
+Starting time loop ...
+
+Calculate error for velocity at time t = 0.0000e+00:
+  Absolute error (L2-norm): 6.88200e-03
+
+Calculate error for pressure at time t = 0.0000e+00:
+  Absolute error (L2-norm): 1.39767e-05
+
+________________________________________________________________________________
+
+ Time step number = 1        advance to t + dt = 0.00000e+00 + 4.05098e-06
+________________________________________________________________________________
+
+Calculate error for velocity at time t = 3.0146e-05:
+  Absolute error (L2-norm): 6.90803e-03
+
+Calculate error for pressure at time t = 3.0146e-05:
+  Absolute error (L2-norm): 3.17374e-02
+
+Calculate error for velocity at time t = 4.7930e-05:
+  Absolute error (L2-norm): 6.96434e-03
+
+Calculate error for pressure at time t = 4.7930e-05:
+  Absolute error (L2-norm): 2.88655e-02
+
+Calculate error for velocity at time t = 7.4610e-05:
+  Absolute error (L2-norm): 7.07096e-03
+
+Calculate error for pressure at time t = 7.4610e-05:
+  Absolute error (L2-norm): 2.91226e-02
+
+Calculate error for velocity at time t = 9.2398e-05:
+  Absolute error (L2-norm): 7.14607e-03
+
+Calculate error for pressure at time t = 9.2398e-05:
+  Absolute error (L2-norm): 2.95351e-02
+
+Calculate error for velocity at time t = 1.1908e-04:
+  Absolute error (L2-norm): 7.25249e-03
+
+Calculate error for pressure at time t = 1.1908e-04:
+  Absolute error (L2-norm): 3.03501e-02
+
+Calculate error for velocity at time t = 1.3687e-04:
+  Absolute error (L2-norm): 7.31585e-03
+
+Calculate error for pressure at time t = 1.3687e-04:
+  Absolute error (L2-norm): 3.09928e-02
+
+Calculate error for velocity at time t = 1.6355e-04:
+  Absolute error (L2-norm): 7.39848e-03
+
+Calculate error for pressure at time t = 1.6355e-04:
+  Absolute error (L2-norm): 3.20417e-02
+
+Calculate error for velocity at time t = 1.8134e-04:
+  Absolute error (L2-norm): 7.44643e-03
+
+Calculate error for pressure at time t = 1.8134e-04:
+  Absolute error (L2-norm): 3.27778e-02
+
+Calculate error for velocity at time t = 2.0802e-04:
+  Absolute error (L2-norm): 7.51076e-03
+
+Calculate error for pressure at time t = 2.0802e-04:
+  Absolute error (L2-norm): 3.39535e-02
+
+Calculate error for velocity at time t = 2.2581e-04:
+  Absolute error (L2-norm): 7.55060e-03
+
+Calculate error for pressure at time t = 2.2581e-04:
+  Absolute error (L2-norm): 3.48165e-02
+Only detected files with run_id = 0 matching "output_test_flat_hill/run_". Not enough data to display convergence table.
+_________________________________________________________________________________
+
+
+
+
+________________________________________________________________________________
+                                                                                
+                ////////                      ///////   ////////                
+                ///                           ///  ///  ///                     
+                //////    ///  ///  ///////   ///  ///  /// ////                
+                ///         ////    //   //   ///  ///  ///  ///                
+                ////////  ///  ///  ///////// ///////   ////////                
+                                                                                
+               High-Order Discontinuous Galerkin for the Exa-Scale              
+________________________________________________________________________________
+
+
+MPI info:
+
+  Number of processes:                       6
+
+Setting up incompressible Navier-Stokes solver:
+
+List of parameters:
+
+Mathematical model:
+  Problem type:                              Unsteady
+  Equation type:                             NavierStokes
+  Formulation of viscous term:               LaplaceFormulation
+  Formulation of convective term:            ConvectiveFormulation
+  Outflow BC for convective term:            false
+  Right-hand side:                           true
+  Boussinesq term:                           false
+  Boussinesq - dynamic part only:            false
+  Use ALE formulation:                       false
+
+Physical quantities:
+  Start time:                                0
+  End time:                                  0.0002241
+  Viscosity:                                 8.285e-06
+  Density:                                   1
+
+Temporal discretization:
+  Temporal discretization method:            BDFConsistentSplittingExtruded
+  Calculation of time step size:             CFL
+  Adaptive time stepping:                    true
+  CFL number:                                0.2
+  Adaptive time stepping limiting factor:    1.2
+  Maximum allowable time step size:          1.798e+308
+  Type of CFL condition:                     VelocityNorm
+  Maximum number of time steps:              2147483647
+  Temporal refinements:                      0
+  Order of time integration scheme:          3
+  Start with low order method:               true
+  Treatment of convective term:              Explicit
+  Solver information:
+  Interval physical time:                    0.004483
+  Interval wall time:                        1.798e+308
+  Interval time steps:                       4294967295
+  Restarted simulation:                      false
+  Restart:
+  Write restart:                             false
+
+Spatial discretization:
+  Triangulation type:                        Distributed
+  Element type:                              Hypercube
+  Number of global refinements:              3
+  Create coarse triangulations:              false
+  Mapping degree:                            3
+  FE space:                                  HDIV
+  Polynomial degree velocity (normal):       3
+  Polynomial degree velocity (tangential):   2
+  Polynomial degree pressure:                MixedOrder
+  Convective term - Upwind factor:           1
+  Convective term - Type of Dirichlet BC's:  Direct
+  Viscous term - IP formulation:             SIPG
+  Viscous term - IP factor:                  1
+  Grad(p) - integration by parts:            true
+  Grad(p) - formulation:                     Weak
+  Grad(p) - use boundary data:               true
+  Div(u) . integration by parts:             true
+  Div(u) - formulation:                      Weak
+  Div(u) - use boundary data:                true
+  Adjust pressure level (if undefined):      ApplyAnalyticalMeanValue
+  Use divergence penalty term:               false
+  Use continuity penalty term:               false
+
+Turbulence:
+  Use turbulence model:                      false
+
+Rheology:
+  Use generalized Newtonian model:           false
+
+Numerical parameters:
+  Block Jacobi matrix-free:                  false
+  Use cell-based face loops:                 false
+  Quadrature rule linearization:             Overintegration32k
+
+Consistent splitting scheme:
+  Apply Leray projection in the PPE
+  Order of extrapolation ...
+   ...convective terms in pressure rhs:      2
+   ... of viscous term in pressure NBC:      2
+
+  Pressure Poisson equation (PPE):
+  interior penalty factor:                   1
+  Solver:                                    CG
+  Maximum number of iterations:              1000
+  Absolute solver tolerance:                 1e-18
+  Relative solver tolerance:                 1e-09
+  Preconditioner:                            Multigrid
+  Update preconditioner pressure step:       false
+  Multigrid type:                            cphMG
+  p-sequence:                                Bisect
+  Min degree matrix-free:                    1
+  Smoother:                                  Chebyshev
+  Preconditioner smoother:                   BlockJacobi
+  Iterations smoother:                       5
+  Smoothing range:                           20
+  Iterations eigenvalue estimation:          20
+  Coarse grid solver:                        Chebyshev
+  Coarse grid preconditioner:                PointJacobi
+  Maximum number of iterations:              10000
+  Absolute solver tolerance:                 1e-12
+  Relative solver tolerance:                 0.001
+  Maximum size of Krylov space:              30
+
+  Projection step:
+
+  Momentum step:
+  Linear solver:
+  Solver:                                    CG
+  Maximum number of iterations:              1000
+  Absolute solver tolerance:                 1e-18
+  Relative solver tolerance:                 1e-09
+  Preconditioner:                            PointJacobi
+  Update of preconditioner:                  false
+
+Solver settings for extruded meshes:
+  Pressure Gauss basis:                      false
+  Fused momentum rhs:                        true
+  Check fused momentum rhs:                  false
+  Momentum rhs norm interval:                16
+  Momentum CG switch / Chebyshev cap:        true / 1.5
+  Initial guess diagnostic interval:         0
+  MG cycle diagnostic interval:              0
+  MG barrier level (post-smoothing):         -1
+  MG skew sample interval:                   0
+  Extrapolation diagnostic interval/window:  0 / 100 / dump 0
+  RT shared memory:                          true
+  Chebyshev kind DG / FE:                    first / first
+  Chebyshev degree DG (0 = default):         0
+  Chebyshev degree FE / linear / FE block:   5 / 3 / 3
+  Smoothing range DG (0 = default) / FE:     0 / 20
+  Eigenvalue factor:                         1.05
+  DG block iterations:                       0
+  FE smoother preconditioner:                PointJacobi
+  FE block from scratch:                     false
+  FE block hanging levels / correction:      false / false
+  FE patch layout:                           false
+  FE eliminate constraints:                  true
+  FE overlap split:                          0.5
+  FE MPI progress interval:                  16
+  FE loop order numbering:                   false
+  FE shared memory:                          false
+  Fused residual restriction / check:        true / false
+  Fused DG prolongation / check:             true / false
+  DG prolongation lane-wise / look-ahead:    false / 2
+  Benchmark DG prolongation:                 0
+  Transfer shared memory / barrier / ranks:  true / false / 0
+  Coarse partition dry run:                  false
+  Coarse partitioning:                       P4est
+  Coarse min DoFs per rank / max fan-in:     0 / 8
+
+Generating grid for 3-dimensional problem:
+
+  Max. number of refinements:                3
+  Number of cells:                           18432
+
+Construct incompressible Navier-Stokes operator ...
+Velocity:
+  degree of 1D polynomials (normal):         3
+  degree of 1D polynomials (tangential):     2
+  number of dofs per cell:                   108
+  number of dofs (total):                    1512000
+Pressure:
+  degree of 1D polynomials:                  2
+  number of dofs per cell:                   27
+  number of dofs (total):                    497664
+Velocity and pressure:
+  number of dofs per cell:                   135
+  number of dofs (total):                    2009664
+
+... done!
+
+Set up incompressible Navier-Stokes operator without dealii::MatrixFree operators ...
+
+... done!
+
+Set up Multistep time integrator ...
+
+Calculation of time step size according to CFL condition:
+
+  CFL:                                       0.2
+  Time step size (global):                   1.848e-06
+  Time step size (adaptive):                 1.848e-06
+
+... done!
+
+Starting time loop ...
+
+Calculate error for velocity at time t = 0.0000e+00:
+  Absolute error (L2-norm): 8.88047e-04
+
+Calculate error for pressure at time t = 0.0000e+00:
+  Absolute error (L2-norm): 1.76493e-06
+
+________________________________________________________________________________
+
+ Time step number = 1        advance to t + dt = 0.00000e+00 + 1.84824e-06
+________________________________________________________________________________
+
+Calculate error for velocity at time t = 2.2650e-05:
+  Absolute error (L2-norm): 8.93058e-04
+
+Calculate error for pressure at time t = 2.2650e-05:
+  Absolute error (L2-norm): 2.40401e-03
+
+Calculate error for velocity at time t = 4.4890e-05:
+  Absolute error (L2-norm): 9.11762e-04
+
+Calculate error for pressure at time t = 4.4890e-05:
+  Absolute error (L2-norm): 2.27792e-03
+
+Calculate error for velocity at time t = 7.1578e-05:
+  Absolute error (L2-norm): 9.28081e-04
+
+Calculate error for pressure at time t = 7.1578e-05:
+  Absolute error (L2-norm): 2.26255e-03
+
+Calculate error for velocity at time t = 9.3818e-05:
+  Absolute error (L2-norm): 9.30927e-04
+
+Calculate error for pressure at time t = 9.3818e-05:
+  Absolute error (L2-norm): 2.35885e-03
+
+Calculate error for velocity at time t = 1.1606e-04:
+  Absolute error (L2-norm): 9.28546e-04
+
+Calculate error for pressure at time t = 1.1606e-04:
+  Absolute error (L2-norm): 2.41099e-03
+
+Calculate error for velocity at time t = 1.3830e-04:
+  Absolute error (L2-norm): 9.25198e-04
+
+Calculate error for pressure at time t = 1.3830e-04:
+  Absolute error (L2-norm): 2.39950e-03
+
+Calculate error for velocity at time t = 1.6054e-04:
+  Absolute error (L2-norm): 9.22919e-04
+
+Calculate error for pressure at time t = 1.6054e-04:
+  Absolute error (L2-norm): 2.34911e-03
+
+Calculate error for velocity at time t = 1.8278e-04:
+  Absolute error (L2-norm): 9.22095e-04
+
+Calculate error for pressure at time t = 1.8278e-04:
+  Absolute error (L2-norm): 2.28774e-03
+
+Calculate error for velocity at time t = 2.0502e-04:
+  Absolute error (L2-norm): 9.22360e-04
+
+Calculate error for pressure at time t = 2.0502e-04:
+  Absolute error (L2-norm): 2.24047e-03
+
+Calculate error for velocity at time t = 2.2726e-04:
+  Absolute error (L2-norm): 9.23222e-04
+
+Calculate error for pressure at time t = 2.2726e-04:
+  Absolute error (L2-norm): 2.22229e-03
+Convergence table for run_id = 0, ..., 1: in output_test_flat_hill/
+
+velocity_L2_absolute   pressure_L2_absolute   
+7.5506e-03 -           3.4816e-02 -           
+9.2322e-04 3.03        2.2223e-03 3.97        
+
+_________________________________________________________________________________
+
