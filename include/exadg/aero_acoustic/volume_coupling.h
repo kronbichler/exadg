@@ -56,7 +56,7 @@ public:
     acoustic_solver_in->pde_operator->initialize_dof_vector_pressure(source_term_acoustic);
     fluid_solver_in->pde_operator->initialize_vector_pressure(source_term_fluid);
 
-    // setup the transfer operator
+    // set up the transfer operator
     if(parameters.fluid_to_acoustic_coupling_strategy ==
        FluidToAcousticCouplingStrategy::ConservativeInterpolation)
     {
@@ -70,7 +70,7 @@ public:
       AssertThrow(false, dealii::ExcMessage("FluidToAcousticCouplingStrategy not implemented."));
     }
 
-    // setup aeroacoustic source term calculator
+    // set up aeroacoustic source term calculator
     SourceTermCalculatorData<dim> data;
     data.dof_index_pressure  = fluid_solver_in->pde_operator->get_dof_index_pressure();
     data.dof_index_velocity  = fluid_solver_in->pde_operator->get_dof_index_velocity();

@@ -167,11 +167,11 @@ Velocity and pressure:
 
 ... done!
 
-Setup incompressible Navier-Stokes operator ...
+Set up incompressible Navier-Stokes operator ...
 
 ... done!
 
-Setup Multistep time integrator ...
+Set up Multistep time integrator ...
 
 User specified time step size:
 

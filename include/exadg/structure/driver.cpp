@@ -67,7 +67,7 @@ Driver<dim, Number>::setup()
     setup_scalar_field = postprocessor->requires_scalar_field();
   }
 
-  // setup spatial operator
+  // set up spatial operator
   pde_operator = std::make_shared<Operator<dim, Number>>(grid,
                                                          mapping,
                                                          multigrid_mappings,

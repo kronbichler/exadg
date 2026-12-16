@@ -48,7 +48,7 @@ TimeIntMultistepBase::TimeIntMultistepBase(double const        start_time_,
 void
 TimeIntMultistepBase::setup(bool const do_restart)
 {
-  this->pcout << std::endl << "Setup Multistep time integrator ..." << std::endl << std::flush;
+  this->pcout << std::endl << "Set up Multistep time integrator ..." << std::endl << std::flush;
 
   // allocate global solution vectors
   allocate_vectors();

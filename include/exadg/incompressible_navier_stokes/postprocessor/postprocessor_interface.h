@@ -43,6 +43,34 @@ public:
   {
   }
 
+  /*
+   * Return whether do_postprocessing() reads the velocity vector passed to it
+   * in this time step. Time integrators that do not keep that vector up to
+   * date in every time step only fill it when this function returns true.
+   * The default returns true. Derived classes that evaluate the velocity
+   * themselves, in addition to the tools of a base class, must take this
+   * into account when overriding the function.
+   */
+  /*
+   * Return whether the postprocessing needs a dealii::MatrixFree object of the spatial operator,
+   * see SpatialOperatorBase::set_matrix_free_needed_for_postprocessing(). This is evaluated before
+   * the setup of the operator and the postprocessor. The default returns true. Derived classes
+   * that use dealii::MatrixFree themselves, in addition to the tools of a base class, must take
+   * this into account when overriding the function.
+   */
+  virtual bool
+  requires_matrix_free() const
+  {
+    return true;
+  }
+
+  virtual bool
+  needs_velocity_vector(double const /*          time */,
+                        types::time_step const /*time_step_number*/) const
+  {
+    return true;
+  }
+
   virtual bool
   needs_constraints_distributed(double const /*          time */,
                                 types::time_step const /*time_step_number*/) const
@@ -58,6 +86,17 @@ public:
                     VectorType const &     pressure,
                     double const           time             = 0.0,
                     types::time_step const time_step_number = numbers::steady_timestep) = 0;
+
+  /*
+   * This function is called once after the time loop of an unsteady problem
+   * has finished, either because the end time has been reached or because of
+   * the wall time limit, with the time of the last time step. It allows to
+   * write results accumulated over the whole run. The default does nothing.
+   */
+  virtual void
+  do_postprocessing_after_time_loop(double const /*time*/)
+  {
+  }
 };
 
 } // namespace IncNS

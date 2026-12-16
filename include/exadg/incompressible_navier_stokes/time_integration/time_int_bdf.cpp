@@ -311,7 +311,7 @@ template<int dim, typename Number>
 void
 TimeIntBDF<dim, Number>::read_restart_vectors()
 {
-  // Setup vectors locally to read into.
+  // Set up vectors locally to read into.
   std::vector<VectorType> vectors_velocity;
   std::vector<VectorType> vectors_pressure;
   for(unsigned int i = 0; i < this->get_size_velocity(); i++)
@@ -702,6 +702,9 @@ TimeIntBDF<dim, Number>::postprocessing() const
     helpers_ale->move_grid(this->get_time());
     helpers_ale->update_pde_operator_after_grid_motion();
   }
+
+  if(postprocessor->needs_velocity_vector(this->get_time(), this->get_time_step_number()))
+    prepare_velocity_for_postprocessing();
 
   // We need to distribute the dofs before computing the error since
   // `dealii::VectorTools::integrate_difference()` does not take constraints into account like

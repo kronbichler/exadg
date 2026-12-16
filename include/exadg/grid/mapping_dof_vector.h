@@ -483,7 +483,7 @@ initialize_coarse_mappings_from_mapping_dof_vector(
   AssertThrow(mapping_q_cache.get(),
               dealii::ExcMessage("Shared pointer mapping_q_cache is invalid."));
 
-  // setup dof-handlers and constraints for all levels using degree_coarse_mappings
+  // set up dof-handlers and constraints for all levels using degree_coarse_mappings
   dealii::FESystem<dim>                          fe(dealii::FE_Q<dim>(degree_coarse_mappings), dim);
   unsigned int const                             n_h_levels = coarse_triangulations.size() + 1;
   std::vector<dealii::DoFHandler<dim>>           dof_handlers_all_levels(n_h_levels);

@@ -51,7 +51,7 @@ Driver<dim, Number>::setup()
 
   pcout << std::endl << "Setting up aero-acoustic solver:" << std::endl;
 
-  // setup acoustic solver
+  // set up acoustic solver
   {
     dealii::Timer timer_local;
 
@@ -60,7 +60,7 @@ Driver<dim, Number>::setup()
     timer_tree.insert({"AeroAcoustic", "Setup", "Acoustic"}, timer_local.wall_time());
   }
 
-  // setup fluid solver
+  // set up fluid solver
   {
     dealii::Timer timer_local;
 
@@ -69,7 +69,7 @@ Driver<dim, Number>::setup()
     timer_tree.insert({"AeroAcoustic", "Setup", "Fluid"}, timer_local.wall_time());
   }
 
-  // setup application
+  // set up application
   application->setup();
 
   setup_volume_coupling();
@@ -85,7 +85,7 @@ Driver<dim, Number>::setup_volume_coupling()
   {
     dealii::Timer timer_local;
 
-    pcout << std::endl << "Setup volume coupling fluid -> acoustic ..." << std::endl;
+    pcout << std::endl << "Set up volume coupling fluid -> acoustic ..." << std::endl;
 
     if(application->parameters.acoustic_source_term_computation ==
        AcousticSourceTermComputation::FromAnalyticSourceTerm)

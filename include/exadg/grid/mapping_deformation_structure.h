@@ -76,7 +76,7 @@ public:
                                                            setup_scalar_field,
                                                            mpi_comm);
 
-    // setup PDE operator and solver
+    // set up PDE operator and solver
     pde_operator->setup();
 
     // finally, initialize dof vector

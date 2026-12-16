@@ -83,11 +83,11 @@ Quadrature rules:
   number of 1D q-points (conv):              7
   number of 1D q-points (vis):               7
 
-Setup compressible Navier-Stokes DG operator ...
+Set up compressible Navier-Stokes DG operator ...
 
 ... done!
 
-Setup time integrator ...
+Set up time integrator ...
 
 Calculation of time step size:
 

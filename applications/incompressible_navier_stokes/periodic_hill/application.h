@@ -23,6 +23,7 @@
 #define APPLICATIONS_INCOMPRESSIBLE_NAVIER_STOKES_TEST_CASES_PERIODIC_HILL_H_
 
 // ExaDG
+#include <exadg/grid/nested_repartitioning.h>
 #include <exadg/utilities/create_directories.h>
 
 // periodic hill application
@@ -457,6 +458,21 @@ public:
       prm.add_parameter("MomentumLinearSolver",
                         momentum_solver_type,
                         "Iterative solver chosen for the momentum (viscous) solver");
+      prm.add_parameter("PressurePoissonRelTol",
+                        rel_tol_pressure_poisson,
+                        "Relative tolerance of the pressure Poisson solver. A value of 0 "
+                        "selects the default (5e-6, or 1e-9 for convergence studies).",
+                        dealii::Patterns::Double(0.0, 1.0));
+      prm.add_parameter("MomentumRelTol",
+                        rel_tol_momentum,
+                        "Relative tolerance of the momentum (viscous) solver. A value of 0 "
+                        "selects the default (5e-10, or 1e-9 for convergence studies).",
+                        dealii::Patterns::Double(0.0, 1.0));
+      prm.add_parameter("PressureSmootherPreconditioner",
+                        pressure_smoother_preconditioner,
+                        "Preconditioner within the Chebyshev smoother on the DG level of the "
+                        "pressure multigrid: PointJacobi or BlockJacobi (fast diagonalization "
+                        "on a Cartesian surrogate of each cell), only for the extruded schemes");
       prm.add_parameter("Inviscid",
                         inviscid,
                         "Consider inviscid flow, i.e., zero viscosity.",
@@ -475,6 +491,15 @@ public:
                         "Setting this limit can terminate a simulation also when the given "
                         "end time was not yet reached.",
                         dealii::Patterns::Double(0.0));
+      prm.add_parameter("CFL",
+                        cfl,
+                        "Courant number of the adaptive time step selection.",
+                        dealii::Patterns::Double(0.0));
+      prm.add_parameter("MaxTimeSteps",
+                        max_time_steps,
+                        "Maximum number of time steps of this run (counted from the "
+                        "start or the restart).",
+                        dealii::Patterns::Integer(1));
       prm.add_parameter("GridDeformationType",
                         grid_deformation_type,
                         "Enum to describe the available types of the hill manifold, "
@@ -507,6 +532,15 @@ public:
       prm.add_parameter("CoarseMeshRefinements",
                         coarse_mesh_refinements,
                         "Number of elements in coarse mesh in x,y,z-direction.");
+      prm.add_parameter("SemiCoarseningCoarsenCoreSteps",
+                        semi_coarsening_coarsen_core_steps,
+                        "Number of multigrid levels with semi-coarsening in y direction "
+                        "close to the walls on which the cells in the core of the channel "
+                        "are additionally coarsened in all directions, giving meshes with "
+                        "hanging nodes. At most 2, the number of semi-coarsened levels. "
+                        "Needs at least 4 global refinements, otherwise the cells in the "
+                        "core are kept.",
+                        dealii::Patterns::Integer(0));
     }
     prm.leave_subsection();
   }
@@ -540,7 +574,7 @@ private:
     // for higher Reynolds numbers.
     double const width_factor = static_cast<double>(coarse_mesh_refinements[2]) /
                                 static_cast<double>(coarse_mesh_refinements[0]);
-    width_channel = length_channel * width_factor;
+    width_channel = length_channel * (0.5 + 0.5 * (width_factor - 0.5));
     AssertThrow(width_factor > 0.5 - 1e-12,
                 dealii::ExcMessage("The width of the channel needs to be at least 4.5 times "
                                    "the height of the hill, i.e., W >= 4.5 * H = 0.5 * L. "
@@ -591,7 +625,8 @@ private:
       temporal_convergence_study ? TimeStepCalculation::UserSpecified : TimeStepCalculation::CFL;
     this->param.adaptive_time_stepping          = temporal_convergence_study ? false : true;
     this->param.max_velocity                    = bulk_velocity;
-    this->param.cfl                             = 0.35; // 0.375;
+    this->param.cfl                             = cfl;
+    this->param.max_number_of_time_steps        = max_time_steps;
     this->param.cfl_exponent_fe_degree_velocity = 1.5;
     this->param.time_step_size                  = 1.0e-4;
     this->param.order_time_integrator           = 3;
@@ -675,9 +710,15 @@ private:
 
     // pressure Poisson equation
     this->param.solver_data_pressure_poisson =
-      SolverData(1000, abs_tol_lin, rel_tol_lin_ppe, LinearSolver::CG, 100);
+      SolverData(1000,
+                 abs_tol_lin,
+                 rel_tol_pressure_poisson > 0.0 ? rel_tol_pressure_poisson : rel_tol_lin_ppe,
+                 LinearSolver::CG,
+                 100);
     this->param.preconditioner_pressure_poisson      = PreconditionerPressurePoisson::Multigrid;
     this->param.multigrid_data_pressure_poisson.type = MultigridType::cphMG;
+    this->param.multigrid_data_pressure_poisson.smoother_data.preconditioner =
+      pressure_smoother_preconditioner;
     this->param.multigrid_data_pressure_poisson.coarse_problem.solver =
       MultigridCoarseGridSolver::Chebyshev;
     this->param.multigrid_data_pressure_poisson.coarse_problem.preconditioner =
@@ -697,7 +738,10 @@ private:
       this->param.order_time_integrator <= 2 ? this->param.order_time_integrator : 2;
 
     this->param.solver_data_momentum =
-      SolverData(1000, abs_tol_lin, rel_tol_lin_momentum, momentum_solver_type);
+      SolverData(1000,
+                 abs_tol_lin,
+                 rel_tol_momentum > 0.0 ? rel_tol_momentum : rel_tol_lin_momentum,
+                 momentum_solver_type);
     this->param.preconditioner_momentum = spatial_discretization == SpatialDiscretization::L2 ?
                                             MomentumPreconditioner::InverseMassMatrix :
                                             MomentumPreconditioner::PointJacobi;
@@ -861,6 +905,36 @@ private:
     const unsigned int global_refinements = grid.triangulation->n_global_levels() - 1;
     if(coarse_mesh_refinements[1] == 3 && global_refinements >= 3)
     {
+      // Coarsening the core of the channel on top of the semi-coarsening
+      // gives meshes with hanging nodes, which needs at least 4 global
+      // refinements to place the interface between the two regions at
+      // element faces on all levels. The core can be coarsened on each of
+      // the two semi-coarsened levels created below, which gives the number
+      // of times the core is coarsened compared to the fine mesh on the
+      // coarser of the two levels.
+      const unsigned int n_semi_coarsened_levels = 2;
+      AssertThrow(semi_coarsening_coarsen_core_steps <= n_semi_coarsened_levels,
+                  dealii::ExcMessage("SemiCoarseningCoarsenCoreSteps = " +
+                                     std::to_string(semi_coarsening_coarsen_core_steps) +
+                                     " exceeds the number of semi-coarsened levels, " +
+                                     std::to_string(n_semi_coarsened_levels)));
+      const unsigned int coarsen_core_steps =
+        global_refinements >= 4 ? semi_coarsening_coarsen_core_steps : 0;
+
+      // Refine the cells in the region within the given fraction of the
+      // channel height from the walls, where the semi-coarsening is
+      // applied. The criterion only depends on the y coordinate, such that
+      // the refinement is the same on both sides of the periodic boundaries.
+      const auto refine_wall_region = [&](dealii::Triangulation<dim> & tria,
+                                          const double                 fraction) {
+        const double y_low  = p_1[1] + fraction * (p_2[1] - p_1[1]);
+        const double y_high = p_2[1] - fraction * (p_2[1] - p_1[1]);
+        for(const auto & cell : tria.active_cell_iterators())
+          if(cell->is_locally_owned() && (cell->center()[1] < y_low || cell->center()[1] > y_high))
+            cell->set_refine_flag();
+        tria.execute_coarsening_and_refinement();
+      };
+
       auto tria2 =
         std::make_shared<dealii::parallel::distributed::Triangulation<dim>>(MPI_COMM_WORLD);
 
@@ -934,8 +1008,21 @@ private:
 
       // Apply the remaining refinements and then append this triangulation to
       // the coarse triangulations stored with the grid, which will be used
-      // for the multigrid setup.
-      tria2->refine_global(global_refinements - 2);
+      // for the multigrid setup. In case the core of the channel should be
+      // coarsened, we apply one global refinement less, which coarsens the
+      // core by a factor of 2 in all directions compared to the fine mesh,
+      // and then refine the cells in the region close to the walls once
+      // more, where this gives the cells coarsened only in y direction as
+      // described above. The interface between the two regions is at the
+      // position 3/18 and 15/18 of the base mesh in y direction, which is a
+      // vertex for at least one refinement of the base mesh.
+      if(coarsen_core_steps > 0)
+      {
+        tria2->refine_global(global_refinements - 3);
+        refine_wall_region(*tria2, 0.25);
+      }
+      else
+        tria2->refine_global(global_refinements - 2);
       auto mapping2 = std::make_shared<dealii::MappingQCache<dim>>(this->param.mapping_degree);
       mapping2->initialize(*tria2, mapping_function_fine);
       grid.coarse_triangulations.push_back(tria2);
@@ -999,11 +1086,96 @@ private:
         tria3->set_manifold(1, manifold_3);
       }
 
-      tria3->refine_global(global_refinements);
+      // In case the core should be coarsened, we apply one global
+      // refinement less per coarsening step and then refine the cells close
+      // to the walls once more per step. Only the layer of cells closest to
+      // the wall, below 4/24 of the channel height, is coarsened in y
+      // direction compared to the next finer level, so the last refinement
+      // is restricted to that layer, whereas the next layer up to 6/24 of
+      // the channel height is coarsened in all directions like the core.
+      // With one step, the core then exactly matches the one of the next
+      // finer level. With two steps, the core and the second layer are
+      // coarsened by a factor of 2 in all directions compared to the next
+      // finer level, with the second layer refined once from the cells of
+      // the core. The positions 2/16 and 14/16 of the base mesh in y
+      // direction are vertices for at least 2 refinements of the base mesh,
+      // and the positions 1/16 and 15/16 for 3 refinements.
+      if(coarsen_core_steps > 0)
+      {
+        tria3->refine_global(global_refinements - coarsen_core_steps);
+        for(unsigned int step = 1; step < coarsen_core_steps; ++step)
+          refine_wall_region(*tria3, 0.25);
+        refine_wall_region(*tria3, 4. / 24.);
+      }
+      else
+        tria3->refine_global(global_refinements);
       auto mapping3 = std::make_shared<dealii::MappingQCache<dim>>(this->param.mapping_degree);
       mapping3->initialize(*tria3, mapping_function_fine);
       grid.coarse_triangulations.push_back(tria3);
       grid.coarse_mappings.push_back(mapping3);
+
+      // statistics of partitions of the coarse levels aligned with the next
+      // finer level, without changing the partitions
+      if(this->param.solver_settings_extruded.coarse_partition_dry_run)
+      {
+        // the degree of the pressure FE levels, transferred in float
+        unsigned int const degree_p = this->param.get_degree_p(this->param.degree_u);
+        GridUtilities::NestedRepartitioning::print_dry_run<dim>(
+          *grid.triangulation,
+          {tria2.get(), tria3.get()},
+          this->param.solver_settings_extruded.transfer_ranks_per_node,
+          dealii::Utilities::fixed_power<dim>(degree_p + 1) * sizeof(float));
+      }
+
+      // Repartition the two coarse triangulations such that each cell is
+      // owned by the (planned) owner of its first child on the next finer
+      // level, optionally balanced within the node, which keeps the data of
+      // the anisotropic transfers on the process or node. p4est cannot
+      // represent these partitions, so the triangulations are recreated as
+      // parallel::fullydistributed::Triangulation. The coarser one keeps its
+      // source for the coarsening sequence of the multigrid hierarchy.
+      std::string const & partitioning = this->param.solver_settings_extruded.coarse_partitioning;
+      if(partitioning != "P4est")
+      {
+        namespace NR = GridUtilities::NestedRepartitioning;
+        NR::NodeLayout const             nodes(this->mpi_comm,
+                                   this->param.solver_settings_extruded.transfer_ranks_per_node);
+        std::vector<NR::Partition> const partitions =
+          NR::compute_partitions<dim>(*grid.triangulation,
+                                      {tria2.get(), tria3.get()},
+                                      nodes,
+                                      partitioning == "InjectionNodeBalance");
+
+        const auto add_periodicity = [](dealii::Triangulation<dim> & tria) {
+          std::vector<
+            dealii::GridTools::PeriodicFacePair<typename dealii::Triangulation<dim>::cell_iterator>>
+            pairs;
+          dealii::GridTools::collect_periodic_faces(tria, 0 + 10, 1 + 10, 0, pairs);
+          if(dim == 3)
+            dealii::GridTools::collect_periodic_faces(tria, 2 + 10, 3 + 10, 2, pairs);
+          tria.add_periodicity(pairs);
+        };
+        unsigned int const index3 = grid.coarse_triangulations.size() - 1;
+        for(unsigned int i = 0; i < 2; ++i)
+        {
+          std::shared_ptr<dealii::Triangulation<dim> const> const source =
+            i == 0 ? std::shared_ptr<dealii::Triangulation<dim> const>(tria2) :
+                     std::shared_ptr<dealii::Triangulation<dim> const>(tria3);
+          auto const tria = NR::create_triangulation<dim>(source,
+                                                          partitions[i],
+                                                          add_periodicity,
+                                                          i == 1 /* keep source */);
+          auto       mapping_new =
+            std::make_shared<dealii::MappingQCache<dim>>(this->param.mapping_degree);
+          mapping_new->initialize(*tria, mapping_function_fine);
+          grid.coarse_triangulations[index3 - 1 + i] = tria;
+          grid.coarse_mappings[index3 - 1 + i]       = mapping_new;
+        }
+        if(dealii::Utilities::MPI::this_mpi_process(this->mpi_comm) == 0)
+          std::cout << std::endl
+                    << "Coarse triangulations of the anisotropic transfers repartitioned: "
+                    << partitioning << std::endl;
+      }
     }
 
     // mappings
@@ -1149,6 +1321,8 @@ private:
 
     MyPostProcessorData<dim> my_pp_data;
     my_pp_data.pp_data = pp_data;
+    my_pp_data.flow_rate_with_matrix_free =
+      this->param.temporal_discretization != TemporalDiscretization::BDFConsistentSplittingExtruded;
 
     // line plot data: calculate statistics along lines
 
@@ -1422,6 +1596,20 @@ private:
     // every sample when the mesh is static.
     my_pp_data.line_plot_data.ale_formulation = this->param.ale_formulation;
 
+    // statistics on the xy plane, averaged in z-direction, with the same
+    // sampling as the line statistics, accumulated over the whole run and
+    // written at its end as a single high-order VTU file into the directory
+    // of the VTU output, named like the directory of the line statistics
+    my_pp_data.plane_data.time_control_data_statistics =
+      my_pp_data.line_plot_data.time_control_data_statistics;
+    my_pp_data.plane_data.directory = pp_data.output_data.directory;
+    {
+      std::string statistics_name = my_pp_data.line_plot_data.directory;
+      statistics_name.pop_back();
+      my_pp_data.plane_data.filename = statistics_name.substr(statistics_name.rfind('/') + 1);
+    }
+    my_pp_data.plane_data.viscosity = viscosity;
+
     // calculation of flow rate (use volume-based computation)
     my_pp_data.mean_velocity_data.calculate = true;
     my_pp_data.mean_velocity_data.directory =
@@ -1513,17 +1701,30 @@ private:
 
   double wall_time_limit = std::numeric_limits<double>::max();
 
+  double       cfl            = 0.35;
+  unsigned int max_time_steps = std::numeric_limits<int>::max();
+
   // grid
   bool consider_box_distort = false; // distort the box grid before mapping
   bool consider_mapping     = true;  // map the box to give the classic periodic hill geometry
   GridDeformationType grid_deformation_type = GridDeformationType::GradedMeshUniform;
   double              grid_stretch_factor   = 1.6;
 
+  // number of semi-coarsened multigrid levels on which the core of the
+  // channel is coarsened
+  unsigned int semi_coarsening_coarsen_core_steps = 1;
+
   // discretization
   TemporalDiscretization temporal_discretization = TemporalDiscretization::Undefined;
   TriangulationType      triangulation_type      = TriangulationType::Distributed;
   SpatialDiscretization  spatial_discretization  = SpatialDiscretization::L2;
   LinearSolver           momentum_solver_type    = LinearSolver::CG;
+
+  PreconditionerSmoother pressure_smoother_preconditioner = PreconditionerSmoother::BlockJacobi;
+
+  // relative solver tolerances, 0 selects the default
+  double rel_tol_pressure_poisson = 0.0;
+  double rel_tol_momentum         = 0.0;
 
   // postprocessing
 

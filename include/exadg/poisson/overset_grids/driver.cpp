@@ -50,7 +50,7 @@ Driver<dim, n_components, Number>::setup()
 {
   pcout << std::endl << "Setting up Poisson solver for overset grids:" << std::endl;
 
-  // setup application
+  // set up application
   AssertThrow(application->domain1.get(), dealii::ExcMessage("Domain 1 is uninitialized."));
   AssertThrow(application->domain2.get(), dealii::ExcMessage("Domain 2 is uninitialized."));
 
@@ -72,14 +72,14 @@ Driver<dim, n_components, Number>::setup()
   application->domain1->setup_post(grid1);
   application->domain2->setup_post(grid2);
 
-  // setup Poisson solvers
+  // set up Poisson solvers
   poisson1->setup(application->domain1, grid1, mapping1, multigrid_mappings1, mpi_comm);
   poisson2->setup(application->domain2, grid2, mapping2, multigrid_mappings2, mpi_comm);
 
-  // setup interface coupling
+  // set up interface coupling
   {
     // domain 1 to domain 2
-    pcout << std::endl << "Setup interface coupling first -> second ..." << std::endl;
+    pcout << std::endl << "Set up interface coupling first -> second ..." << std::endl;
 
     first_to_second = std::make_shared<InterfaceCoupling<rank, dim, Number>>();
     // No map of boundary IDs can be provided to make the search more efficient. The reason behind
@@ -94,7 +94,7 @@ Driver<dim, n_components, Number>::setup()
     pcout << std::endl << "... done." << std::endl;
 
     // domain 2 to domain 1
-    pcout << std::endl << "Setup interface coupling second -> first ..." << std::endl;
+    pcout << std::endl << "Set up interface coupling second -> first ..." << std::endl;
 
     second_to_first = std::make_shared<InterfaceCoupling<rank, dim, Number>>();
     second_to_first->setup(poisson1->pde_operator->get_container_interface_data(),

@@ -40,10 +40,10 @@ public:
         MPI_Comm const                                                       mpi_comm,
         bool const                                                           is_test)
   {
-    // setup application
+    // set up application
     application->setup(grid, mapping);
 
-    // setup spatial operator
+    // set up spatial operator
     pde_operator = std::make_shared<Acoustics::SpatialOperator<dim, Number>>(
       grid,
       mapping,

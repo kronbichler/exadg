@@ -67,14 +67,14 @@ SolverStructure<dim, Number>::setup(
   MPI_Comm const                                              mpi_comm,
   bool const                                                  is_test)
 {
-  // setup application
+  // set up application
   application->setup(grid, mapping, multigrid_mappings);
 
   // initialize postprocessor, i.e., get user parameters
   postprocessor                 = application->create_postprocessor();
   bool const setup_scalar_field = postprocessor->requires_scalar_field();
 
-  // setup spatial operator
+  // set up spatial operator
   pde_operator =
     std::make_shared<Structure::Operator<dim, Number>>(grid,
                                                        mapping,

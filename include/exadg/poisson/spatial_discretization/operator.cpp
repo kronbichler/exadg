@@ -289,7 +289,7 @@ Operator<dim, n_components, Number>::setup(
   std::shared_ptr<dealii::MatrixFree<dim, Number> const> matrix_free_in,
   std::shared_ptr<MatrixFreeData<dim, Number> const>     matrix_free_data_in)
 {
-  pcout << std::endl << "Setup Poisson operator ..." << std::endl;
+  pcout << std::endl << "Set up Poisson operator ..." << std::endl;
 
   matrix_free      = matrix_free_in;
   matrix_free_data = matrix_free_data_in;

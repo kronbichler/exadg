@@ -111,7 +111,7 @@ private:
     dealii::AlignedVector<dealii::VectorizedArray<Number>> solution(
       dofs_per_cell, dealii::make_vectorized_array<Number>(0.0));
 
-    // setup elementwise solver
+    // set up elementwise solver
     if(iterative_solver_data.solver_type == Solver::CG)
     {
       solver = std::make_shared<

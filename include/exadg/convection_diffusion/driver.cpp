@@ -133,7 +133,7 @@ Driver<dim, Number>::setup()
                                             "scalar",
                                             mpi_comm);
 
-  // setup convection-diffusion operator
+  // set up convection-diffusion operator
   pde_operator->setup();
 
   if(not is_throughput_study)

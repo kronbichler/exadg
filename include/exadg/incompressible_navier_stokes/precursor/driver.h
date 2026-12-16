@@ -56,7 +56,7 @@ public:
         MPI_Comm const &                       mpi_comm,
         bool const                             is_test)
   {
-    // setup application
+    // set up application
     domain->setup(grid, mapping, multigrid_mappings, subsection_names_parameters);
 
     // ALE is not used for this solver
@@ -85,14 +85,14 @@ public:
                         matrix_free_data->get_quadrature_vector(),
                         matrix_free_data->data);
 
-    // setup Navier-Stokes operator
+    // set up Navier-Stokes operator
     pde_operator->setup(matrix_free, matrix_free_data);
 
-    // setup postprocessor
+    // set up postprocessor
     postprocessor = domain->create_postprocessor();
     postprocessor->setup(*pde_operator);
 
-    // Setup time integrator
+    // Set up time integrator
     time_integrator = create_time_integrator<dim, Number>(
       pde_operator, helpers_ale_dummy, postprocessor, domain->get_parameters(), mpi_comm, is_test);
 
