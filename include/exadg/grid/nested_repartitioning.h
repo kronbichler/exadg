@@ -621,9 +621,9 @@ print_dry_run(dealii::Triangulation<dim> const &                      fine,
  * @p fine -> @p trias[0] -> @p trias[1] -> ... (from fine to coarse): each
  * cell is owned by the planned owner of its first child on the next finer
  * level (the actual owner on @p fine), balanced within each node if
- * @p balance_within_node is set. With @p strides (one per entry of
- * @p trias), the owner is replaced by its group leader, see
- * NodeLayout::leader(), such that only every stride-th rank owns cells. The
+ * @p balance_within_node is set. With @p owner_maps (one per entry of
+ * @p trias, empty functions for none), the owner is replaced by the result of
+ * the map, see plan_rank_reduction(). The
  * result holds one partition per entry of @p trias, in the layout of the
  * actual (source) partition of the respective triangulation.
  */
@@ -633,10 +633,10 @@ compute_partitions(dealii::Triangulation<dim> const &                      fine,
                    std::vector<dealii::Triangulation<dim> const *> const & trias,
                    NodeLayout const &                                      nodes,
                    bool const                                              balance_within_node,
-                   std::vector<unsigned int> const &                       strides = {})
+                   std::vector<std::function<unsigned int(unsigned int)>> const & owner_maps = {})
 {
-  AssertThrow(strides.empty() || strides.size() == trias.size(),
-              dealii::ExcMessage("Need one stride per triangulation"));
+  AssertThrow(owner_maps.empty() || owner_maps.size() == trias.size(),
+              dealii::ExcMessage("Need one owner map per triangulation"));
   std::vector<Partition> partitions;
   partitions.reserve(trias.size());
   dealii::Triangulation<dim> const * finer = &fine;
@@ -647,11 +647,10 @@ compute_partitions(dealii::Triangulation<dim> const &                      fine,
     Children const children =
       collect_children(*finer, partitions.empty() ? nullptr : &partitions.back(), cells, *coarser);
     Partition injected = inject(*coarser, children);
-    if(!strides.empty())
+    if(!owner_maps.empty() && owner_maps[partitions.size()])
       for(unsigned int i = 0; i < injected.owner.locally_owned_size(); ++i)
         injected.owner.local_element(i) =
-          nodes.leader(static_cast<unsigned int>(injected.owner.local_element(i)),
-                       strides[partitions.size()]);
+          owner_maps[partitions.size()](static_cast<unsigned int>(injected.owner.local_element(i)));
     partitions.push_back(balance_within_node ? balance_in_node(*coarser, injected, nodes) :
                                                std::move(injected));
     finer = coarser;
@@ -705,6 +704,154 @@ compute_rank_strides(std::vector<double> const & n_dofs,
     strides.push_back(stride);
   }
   return strides;
+}
+
+/**
+ * The ranks owning cells on a sequence of levels from fine to coarse and how
+ * the owners of a level follow from those of the next finer one, see
+ * plan_rank_reduction().
+ */
+struct RankReductionPlan
+{
+  // the number of ranks owning cells on each level
+  std::vector<unsigned int> n_active_ranks;
+  // the owner of a cell given the owner of its first child on the next finer
+  // level; empty function where the level keeps the owners
+  std::vector<std::function<unsigned int(unsigned int)>> owner_maps;
+};
+
+/**
+ * Plan the ranks of a sequence of levels with @p n_dofs unknowns (fine to
+ * coarse) such that each owning rank has at least @p min_dofs_per_rank
+ * unknowns, with at most @p max_fan_in ranks merged into one from a level to
+ * the next coarser one. The policies differ in which ranks remain:
+ * - "Spread": every stride-th rank, first within each node, then the first
+ *   node of each group of nodes, see NodeLayout::leader(); all nodes stay
+ *   active as long as possible.
+ * - "Compact": the lowest ranks (by node and position within the node), such
+ *   that the coarse levels are packed onto the first nodes.
+ * - "NodeFirst": every f-th rank within each node down to
+ *   @p min_ranks_per_node ranks per node (0: ranks per node divided by
+ *   @p max_fan_in, i.e., a single step), then the high nodes are removed,
+ *   node j going to node j / g, and with one node left, the ranks of that
+ *   node are reduced further.
+ */
+inline RankReductionPlan
+plan_rank_reduction(std::string const &         policy,
+                    std::vector<double> const & n_dofs,
+                    NodeLayout const &          nodes,
+                    double const                min_dofs_per_rank,
+                    unsigned int const          max_fan_in,
+                    unsigned int const          min_ranks_per_node)
+{
+  unsigned int const n_ranks = nodes.node_of_rank.size();
+  unsigned int const rpn     = nodes.ranks_per_node();
+  RankReductionPlan  plan;
+  auto const         enough = [&](double const dofs, unsigned int const ranks) {
+    return dofs / std::max(1u, ranks) >= min_dofs_per_rank;
+  };
+  // the smallest factor in [2, max_fan_in] (among those accepted by 'valid')
+  // that reaches the threshold, otherwise the largest valid one, 1 if none
+  auto const choose_factor = [&](double const dofs, unsigned int const ranks, auto const & valid) {
+    unsigned int best = 1;
+    for(unsigned int f = 2; f <= max_fan_in; ++f)
+      if(valid(f))
+      {
+        best = f;
+        if(enough(dofs, (ranks + f - 1) / f))
+          break;
+      }
+    return best;
+  };
+  auto const virtual_rank = [&nodes, rpn](unsigned int const r) {
+    return nodes.node_index_of_rank[r] * rpn + nodes.index_in_node[r];
+  };
+  auto const rank_of = [&nodes](unsigned int const node, unsigned int const local) {
+    return nodes
+      .ranks_of_node[node][std::min<std::size_t>(local, nodes.ranks_of_node[node].size() - 1)];
+  };
+
+  if(policy == "Spread")
+  {
+    std::vector<unsigned int> const strides =
+      compute_rank_strides(n_dofs, n_ranks, nodes, min_dofs_per_rank, max_fan_in);
+    unsigned int previous = 1;
+    for(unsigned int const s : strides)
+    {
+      plan.n_active_ranks.push_back((n_ranks + s - 1) / s);
+      if(s == previous)
+        plan.owner_maps.emplace_back();
+      else
+        plan.owner_maps.emplace_back(
+          [&nodes, s](unsigned int const r) { return nodes.leader(r, s); });
+      previous = s;
+    }
+  }
+  else if(policy == "Compact")
+  {
+    unsigned int active = n_ranks;
+    for(double const dofs : n_dofs)
+    {
+      unsigned int const f =
+        enough(dofs, active) ? 1 : choose_factor(dofs, active, [](unsigned int) { return true; });
+      active = (active + f - 1) / f;
+      plan.n_active_ranks.push_back(active);
+      if(f == 1)
+        plan.owner_maps.emplace_back();
+      else
+        plan.owner_maps.emplace_back([=](unsigned int const r) {
+          unsigned int const v = virtual_rank(r) / f;
+          return rank_of(v / rpn, v % rpn);
+        });
+    }
+  }
+  else if(policy == "NodeFirst")
+  {
+    unsigned int const min_per_node =
+      min_ranks_per_node > 0 ? min_ranks_per_node : std::max(1u, rpn / max_fan_in);
+    unsigned int local_stride = 1, active_nodes = nodes.n_nodes;
+    for(double const dofs : n_dofs)
+    {
+      unsigned int const                        per_node = (rpn + local_stride - 1) / local_stride;
+      unsigned int const                        active   = per_node * active_nodes;
+      std::function<unsigned int(unsigned int)> map;
+      if(!enough(dofs, active))
+      {
+        auto const in_node_valid = [&, per_node](unsigned int const f, unsigned int const minimum) {
+          return rpn % (local_stride * f) == 0 && per_node / f >= minimum;
+        };
+        unsigned int f = 1, g = 1;
+        if(active_nodes > 1 && per_node > min_per_node)
+          f = choose_factor(dofs, active, [&](unsigned int f) {
+            return in_node_valid(f, min_per_node);
+          });
+        if(f == 1 && active_nodes > 1)
+          g = choose_factor(dofs, active, [](unsigned int) { return true; });
+        if(f == 1 && g == 1)
+          f = choose_factor(dofs, active, [&](unsigned int f) { return in_node_valid(f, 1); });
+        if(f > 1)
+        {
+          unsigned int const stride = local_stride * f;
+          map                       = [=, &nodes](unsigned int const r) {
+            return rank_of(nodes.node_index_of_rank[r], nodes.index_in_node[r] / stride * stride);
+          };
+          local_stride = stride;
+        }
+        else if(g > 1)
+        {
+          map = [=, &nodes](unsigned int const r) {
+            return rank_of(nodes.node_index_of_rank[r] / g, nodes.index_in_node[r]);
+          };
+          active_nodes = (active_nodes + g - 1) / g;
+        }
+      }
+      plan.n_active_ranks.push_back((rpn + local_stride - 1) / local_stride * active_nodes);
+      plan.owner_maps.push_back(map);
+    }
+  }
+  else
+    AssertThrow(false, dealii::ExcMessage("Unknown rank reduction policy " + policy));
+  return plan;
 }
 
 /**

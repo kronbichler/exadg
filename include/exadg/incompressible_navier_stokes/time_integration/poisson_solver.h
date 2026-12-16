@@ -701,7 +701,12 @@ public:
     for(unsigned int i = 0; i < poly.size(); ++i)
       for(unsigned int j = 0; j < degree_fine + 1; ++j)
       {
-        prolongation_matrix_data[i * (degree_fine + 1) + j] = static_cast<Number>(i == j);
+        // the fine cell is the coarse cell: identity for equal degrees,
+        // interpolation between the degrees otherwise
+        prolongation_matrix_data[i * (degree_fine + 1) + j] =
+          dof_handler_coarse.get_fe().degree == degree_fine ?
+            static_cast<Number>(i == j) :
+            static_cast<Number>(poly[i].value(points_fine[j][0]));
         prolongation_matrix_data[size_prol + i * (degree_fine + 1) + j] =
           poly[i].value(0.5 * points_fine[j][0]);
         prolongation_matrix_data[2 * size_prol + i * (degree_fine + 1) + j] =
@@ -816,32 +821,14 @@ public:
     std::atomic_thread_fence(std::memory_order_acquire);
     timer.lap(4);
 
-    const unsigned int size_fine =
-      operator_fine.get_matrix_free().get_dof_handler().get_fe().degree + 1;
     const unsigned int n_cell_batches = operator_fine.n_cell_batches();
-    for(unsigned int cell = 0; cell < n_cell_batches; ++cell)
-    {
-      if(size_fine == 2)
-        do_prolongate_and_add_on_cell<2>(cell, dst, src);
-      else if(size_fine == 3)
-        do_prolongate_and_add_on_cell<3>(cell, dst, src);
-      else if(size_fine == 4)
-        do_prolongate_and_add_on_cell<4>(cell, dst, src);
-      else if(size_fine == 5)
-        do_prolongate_and_add_on_cell<5>(cell, dst, src);
-      else if(size_fine == 6)
-        do_prolongate_and_add_on_cell<6>(cell, dst, src);
-      else if(size_fine == 7)
-        do_prolongate_and_add_on_cell<7>(cell, dst, src);
-      else if(size_fine == 8)
-        do_prolongate_and_add_on_cell<8>(cell, dst, src);
-      else if(size_fine == 9)
-        do_prolongate_and_add_on_cell<9>(cell, dst, src);
-      else
-        AssertThrow(false,
-                    ExcMessage("Fine degree " + std::to_string(size_fine - 1) +
-                               " not instantiated"));
-    }
+    dispatch_sizes(operator_fine.get_matrix_free().get_dof_handler().get_fe().degree + 1,
+                   operator_coarse.get_matrix_free().get_dof_handler().get_fe().degree + 1,
+                   [&](auto size_fine, auto size_coarse) {
+                     for(unsigned int cell = 0; cell < n_cell_batches; ++cell)
+                       do_prolongate_and_add_on_cell<decltype(size_fine)::value,
+                                                     decltype(size_coarse)::value>(cell, dst, src);
+                   });
 
     timer.lap(5);
 
@@ -913,29 +900,14 @@ private:
     wait_for_signals(restriction_done_recv);
     wait_for_signals(restriction_done_send);
     timer.lap(1);
-    for(unsigned int cell = 0; cell < n_cell_batches; ++cell)
-    {
-      if(size_fine == 2)
-        do_restrict_and_add_on_cell<2, residual>(cell, dst, src, rhs);
-      else if(size_fine == 3)
-        do_restrict_and_add_on_cell<3, residual>(cell, dst, src, rhs);
-      else if(size_fine == 4)
-        do_restrict_and_add_on_cell<4, residual>(cell, dst, src, rhs);
-      else if(size_fine == 5)
-        do_restrict_and_add_on_cell<5, residual>(cell, dst, src, rhs);
-      else if(size_fine == 6)
-        do_restrict_and_add_on_cell<6, residual>(cell, dst, src, rhs);
-      else if(size_fine == 7)
-        do_restrict_and_add_on_cell<7, residual>(cell, dst, src, rhs);
-      else if(size_fine == 8)
-        do_restrict_and_add_on_cell<8, residual>(cell, dst, src, rhs);
-      else if(size_fine == 9)
-        do_restrict_and_add_on_cell<9, residual>(cell, dst, src, rhs);
-      else
-        AssertThrow(false,
-                    ExcMessage("Fine degree " + std::to_string(size_fine - 1) +
-                               " not instantiated"));
-    }
+    dispatch_sizes(size_fine,
+                   operator_coarse.get_matrix_free().get_dof_handler().get_fe().degree + 1,
+                   [&](auto size_fine_c, auto size_coarse_c) {
+                     for(unsigned int cell = 0; cell < n_cell_batches; ++cell)
+                       do_restrict_and_add_on_cell<decltype(size_fine_c)::value,
+                                                   decltype(size_coarse_c)::value,
+                                                   residual>(cell, dst, src, rhs);
+                   });
 
     timer.lap(2);
     const unsigned int dofs_per_cell =
@@ -1579,19 +1551,130 @@ private:
     std::atomic_thread_fence(std::memory_order_acquire);
   }
 
-  template<int size_fine>
+  // Call f(std::integral_constant<int, size_fine>, std::integral_constant<int,
+  // size_coarse>) for the 1D sizes of the fine and coarse elements: equal
+  // degrees (h-transfer) or the coarser degree of the polynomial hierarchy
+  // (p-transfer, see get_coarser_fe_degree()), fine degrees 1 to 8
+  template<typename Function>
+  static void
+  dispatch_sizes(const unsigned int size_fine, const unsigned int size_coarse, Function && f)
+  {
+    const bool found = dispatch_sizes_impl(size_fine,
+                                           size_coarse,
+                                           f,
+                                           std::integer_sequence<int, 2, 3, 4, 5, 6, 7, 8, 9>());
+    AssertThrow(found,
+                ExcMessage("Transfer from degree " + std::to_string(size_fine - 1) + " to degree " +
+                           std::to_string(size_coarse - 1) + " not instantiated"));
+  }
+
+  template<typename Function, int... sizes>
+  static bool
+  dispatch_sizes_impl(const unsigned int size_fine,
+                      const unsigned int size_coarse,
+                      Function &         f,
+                      std::integer_sequence<int, sizes...>)
+  {
+    return (dispatch_size<sizes>(size_fine, size_coarse, f) || ...);
+  }
+
+  template<int size_fine, typename Function>
+  static bool
+  dispatch_size(const unsigned int size_fine_in, const unsigned int size_coarse, Function & f)
+  {
+    if(size_fine_in != static_cast<unsigned int>(size_fine))
+      return false;
+    if(size_coarse == static_cast<unsigned int>(size_fine))
+    {
+      f(std::integral_constant<int, size_fine>(), std::integral_constant<int, size_fine>());
+      return true;
+    }
+    constexpr int size_p = get_coarser_fe_degree(size_fine - 1) + 1;
+    if constexpr(size_p != size_fine && size_p >= 2)
+      if(size_coarse == static_cast<unsigned int>(size_p))
+      {
+        f(std::integral_constant<int, size_fine>(), std::integral_constant<int, size_p>());
+        return true;
+      }
+    return false;
+  }
+
+  // Interpolate between the coarse and the fine cell values with the
+  // interpolation matrices of the cell in each direction: from the coarse
+  // values in 'in' to the fine cell for the prolongation, the transpose for
+  // the restriction. 'in' and 'out' hold size_fine^dim entries and are both
+  // overwritten when the sizes differ; returns the array with the result.
+  template<int size_fine, int size_coarse, bool prolongate>
+  VectorizedArray<Number> *
+  interpolate_on_cell(const unsigned int        cell,
+                      VectorizedArray<Number> * in,
+                      VectorizedArray<Number> * out) const
+  {
+    AssertDimension(prolongation_matrix_data.size(), size_coarse * size_fine * 3);
+    VectorizedArray<Number>           interpolation_matrix[size_coarse * size_fine];
+    std::array<unsigned int, n_lanes> indices_interpolation;
+    dealii::internal::EvaluatorTensorProduct<dealii::internal::evaluate_general,
+                                             dim,
+                                             size_coarse,
+                                             size_fine,
+                                             VectorizedArray<Number>>
+                              evaluator;
+    VectorizedArray<Number> * arrays[2] = {in, out};
+    unsigned int              current   = 0;
+    const auto                apply     = [&](auto direction) {
+      constexpr int d = decltype(direction)::value;
+      for(unsigned int v = 0; v < n_lanes; ++v)
+        indices_interpolation[v] = interpolation_index_of_cells[cell][d][v];
+      vectorized_load_and_transpose(size_coarse * size_fine,
+                                    prolongation_matrix_data.data(),
+                                    indices_interpolation.data(),
+                                    interpolation_matrix);
+      // in place for equal sizes, otherwise alternating between the arrays
+      if constexpr(size_coarse == size_fine)
+        evaluator.template apply<d, prolongate, false>(interpolation_matrix,
+                                                       arrays[current],
+                                                       arrays[current]);
+      else
+      {
+        evaluator.template apply<d, prolongate, false>(interpolation_matrix,
+                                                       arrays[current],
+                                                       arrays[1 - current]);
+        current = 1 - current;
+      }
+    };
+    // the evaluator expects the fine size in the directions before the
+    // current one and the coarse size in those after it, so the prolongation
+    // starts with direction 0 and the restriction with direction dim-1
+    if constexpr(prolongate)
+    {
+      apply(std::integral_constant<int, 0>());
+      if constexpr(dim > 1)
+        apply(std::integral_constant<int, 1>());
+      if constexpr(dim > 2)
+        apply(std::integral_constant<int, 2>());
+    }
+    else
+    {
+      if constexpr(dim > 2)
+        apply(std::integral_constant<int, 2>());
+      if constexpr(dim > 1)
+        apply(std::integral_constant<int, 1>());
+      apply(std::integral_constant<int, 0>());
+    }
+    return arrays[current];
+  }
+
+  template<int size_fine, int size_coarse>
   void
   do_prolongate_and_add_on_cell(const unsigned int cell,
                                 VectorType &       dst,
                                 const VectorType & src) const
   {
-    constexpr int size_coarse = size_fine;
-    AssertDimension(prolongation_matrix_data.size(), size_coarse * size_fine * 3);
-    AssertDimension(prolongation_matrix_data.size(), size_coarse * size_fine * 3);
-    constexpr unsigned int  dofs_per_cell = Utilities::pow(size_fine, dim);
+    constexpr unsigned int  dofs_per_cell        = Utilities::pow(size_fine, dim);
+    constexpr unsigned int  dofs_per_cell_coarse = Utilities::pow(size_coarse, dim);
     VectorizedArray<Number> tmp[dofs_per_cell];
-    Number                  tmp2[dofs_per_cell];
-    VectorizedArray<Number> interpolation_matrix[size_coarse * size_fine];
+    VectorizedArray<Number> tmp_out[size_coarse == size_fine ? 1 : dofs_per_cell];
+    Number                  tmp2[dofs_per_cell_coarse];
     const unsigned int      locally_owned_size = partitioner_coarse_cells->locally_owned_size();
 
     for(unsigned int v = 0; v < n_lanes; ++v)
@@ -1602,54 +1685,22 @@ private:
           cell_indices_to_be_read[cell * n_lanes + v] / n_lanes,
           cell_indices_to_be_read[cell * n_lanes + v] % n_lanes,
           tmp2);
-        for(unsigned int i = 0; i < dofs_per_cell; ++i)
+        for(unsigned int i = 0; i < dofs_per_cell_coarse; ++i)
           tmp[i][v] = tmp2[i];
       }
       else if(cell_indices_to_be_read[cell * n_lanes + v] != numbers::invalid_unsigned_int)
       {
         const Number * ptr =
           ghost_cell_values[cell_indices_to_be_read[cell * n_lanes + v] - locally_owned_size];
-        for(unsigned int i = 0; i < dofs_per_cell; ++i)
+        for(unsigned int i = 0; i < dofs_per_cell_coarse; ++i)
           tmp[i][v] = ptr[i];
       }
       else
-        for(unsigned int i = 0; i < dofs_per_cell; ++i)
+        for(unsigned int i = 0; i < dofs_per_cell_coarse; ++i)
           tmp[i][v] = 0;
 
-    std::array<unsigned int, n_lanes> indices_interpolation;
-    dealii::internal::EvaluatorTensorProduct<dealii::internal::evaluate_general,
-                                             dim,
-                                             size_coarse,
-                                             size_fine,
-                                             VectorizedArray<Number>>
-      evaluator;
-    for(unsigned int v = 0; v < n_lanes; ++v)
-      indices_interpolation[v] = interpolation_index_of_cells[cell][0][v];
-    vectorized_load_and_transpose(size_coarse * size_fine,
-                                  prolongation_matrix_data.data(),
-                                  indices_interpolation.data(),
-                                  interpolation_matrix);
-    evaluator.template apply<0, true, false>(interpolation_matrix, tmp, tmp);
-    if constexpr(dim > 1)
-    {
-      for(unsigned int v = 0; v < n_lanes; ++v)
-        indices_interpolation[v] = interpolation_index_of_cells[cell][1][v];
-      vectorized_load_and_transpose(size_coarse * size_fine,
-                                    prolongation_matrix_data.data(),
-                                    indices_interpolation.data(),
-                                    interpolation_matrix);
-      evaluator.template apply<1, true, false>(interpolation_matrix, tmp, tmp);
-    }
-    if constexpr(dim > 2)
-    {
-      for(unsigned int v = 0; v < n_lanes; ++v)
-        indices_interpolation[v] = interpolation_index_of_cells[cell][2][v];
-      vectorized_load_and_transpose(size_coarse * size_fine,
-                                    prolongation_matrix_data.data(),
-                                    indices_interpolation.data(),
-                                    interpolation_matrix);
-      evaluator.template apply<2, true, false>(interpolation_matrix, tmp, tmp);
-    }
+    VectorizedArray<Number> * result =
+      interpolate_on_cell<size_fine, size_coarse, true>(cell, tmp, tmp_out);
 
     if constexpr(size_fine == 2)
     {
@@ -1658,29 +1709,27 @@ private:
       for(unsigned int i = 0; i < dofs_per_cell; ++i)
         for(unsigned int v = 0; v < n_lanes; ++v)
           if(indices[i * n_lanes + v] != numbers::invalid_unsigned_int)
-            dst.local_element(indices[i * n_lanes + v]) += tmp[i][v];
+            dst.local_element(indices[i * n_lanes + v]) += result[i][v];
     }
     else if(operator_fine.uses_patch_layout())
-      operator_fine.template distribute_local_to_global_owned<size_fine - 1>(cell, tmp, dst);
+      operator_fine.template distribute_local_to_global_owned<size_fine - 1>(cell, result, dst);
     else
       operator_fine.template distribute_local_to_global_compressed<size_fine - 1, size_fine, 1>(
-        dst, fine_dof_indices, all_indices_unconstrained, cell, {}, true, tmp);
+        dst, fine_dof_indices, all_indices_unconstrained, cell, {}, true, result);
   }
 
-  template<int size_fine, bool residual>
+  template<int size_fine, int size_coarse, bool residual>
   void
   do_restrict_and_add_on_cell(const unsigned int cell,
                               VectorType &       dst,
                               const VectorType & src,
                               const VectorType * rhs) const
   {
-    constexpr int size_coarse = size_fine;
-    AssertDimension(prolongation_matrix_data.size(), size_coarse * size_fine * 3);
-    AssertDimension(prolongation_matrix_data.size(), size_coarse * size_fine * 3);
-    constexpr unsigned int  dofs_per_cell = Utilities::pow(size_fine, dim);
+    constexpr unsigned int  dofs_per_cell        = Utilities::pow(size_fine, dim);
+    constexpr unsigned int  dofs_per_cell_coarse = Utilities::pow(size_coarse, dim);
     VectorizedArray<Number> tmp[dofs_per_cell];
-    Number                  tmp2[dofs_per_cell];
-    VectorizedArray<Number> interpolation_matrix[size_coarse * size_fine];
+    VectorizedArray<Number> tmp_out[size_coarse == size_fine ? 1 : dofs_per_cell];
+    Number                  tmp2[dofs_per_cell_coarse];
 
     if constexpr(size_fine == 2)
     {
@@ -1707,47 +1756,15 @@ private:
       for(unsigned int i = 0; i < dofs_per_cell; ++i)
         tmp[i] -= cell_result[i];
     }
-    std::array<unsigned int, n_lanes> indices_interpolation;
-    dealii::internal::EvaluatorTensorProduct<dealii::internal::evaluate_general,
-                                             dim,
-                                             size_coarse,
-                                             size_fine,
-                                             VectorizedArray<Number>>
-      evaluator;
-    for(unsigned int v = 0; v < n_lanes; ++v)
-      indices_interpolation[v] = interpolation_index_of_cells[cell][0][v];
-    vectorized_load_and_transpose(size_coarse * size_fine,
-                                  prolongation_matrix_data.data(),
-                                  indices_interpolation.data(),
-                                  interpolation_matrix);
-    evaluator.template apply<0, false, false>(interpolation_matrix, tmp, tmp);
-    if constexpr(dim > 1)
-    {
-      for(unsigned int v = 0; v < n_lanes; ++v)
-        indices_interpolation[v] = interpolation_index_of_cells[cell][1][v];
-      vectorized_load_and_transpose(size_coarse * size_fine,
-                                    prolongation_matrix_data.data(),
-                                    indices_interpolation.data(),
-                                    interpolation_matrix);
-      evaluator.template apply<1, false, false>(interpolation_matrix, tmp, tmp);
-    }
-    if constexpr(dim > 2)
-    {
-      for(unsigned int v = 0; v < n_lanes; ++v)
-        indices_interpolation[v] = interpolation_index_of_cells[cell][2][v];
-      vectorized_load_and_transpose(size_coarse * size_fine,
-                                    prolongation_matrix_data.data(),
-                                    indices_interpolation.data(),
-                                    interpolation_matrix);
-      evaluator.template apply<2, false, false>(interpolation_matrix, tmp, tmp);
-    }
+    const VectorizedArray<Number> * result =
+      interpolate_on_cell<size_fine, size_coarse, false>(cell, tmp, tmp_out);
 
     const unsigned int locally_owned_size = partitioner_coarse_cells->locally_owned_size();
     for(unsigned int v = 0; v < n_lanes; ++v)
       if(cell_indices_to_be_read[cell * n_lanes + v] < locally_owned_size)
       {
-        for(unsigned int i = 0; i < dofs_per_cell; ++i)
-          tmp2[i] = tmp[i][v];
+        for(unsigned int i = 0; i < dofs_per_cell_coarse; ++i)
+          tmp2[i] = result[i][v];
         operator_coarse.template distribute_local_to_global_compressed<size_coarse - 1>(
           dst,
           cell_indices_to_be_read[cell * n_lanes + v] / n_lanes,
@@ -1758,13 +1775,13 @@ private:
       {
         Number * ptr =
           recv_buffer +
-          (cell_indices_to_be_read[cell * n_lanes + v] - locally_owned_size) * dofs_per_cell;
+          (cell_indices_to_be_read[cell * n_lanes + v] - locally_owned_size) * dofs_per_cell_coarse;
         if(first_contribution_lanes[cell] & (1u << v))
-          for(unsigned int i = 0; i < dofs_per_cell; ++i)
-            ptr[i] = tmp[i][v];
+          for(unsigned int i = 0; i < dofs_per_cell_coarse; ++i)
+            ptr[i] = result[i][v];
         else
-          for(unsigned int i = 0; i < dofs_per_cell; ++i)
-            ptr[i] += tmp[i][v];
+          for(unsigned int i = 0; i < dofs_per_cell_coarse; ++i)
+            ptr[i] += result[i][v];
       }
   }
 };
@@ -2034,12 +2051,19 @@ public:
     // polynomial on the same triangulation, 2 = anisotropic
     transfer_kinds.assign(max_level + 1, 0);
     for(unsigned int level = 1; level <= max_level; ++level)
-      transfer_kinds[level] =
-        level <= top_p_level - fe_hierarchy.max_level() ?
-          0 :
-          (level <= top_p_level ?
-             (level_triangulations[level] == level_triangulations[level - 1] ? 1 : 0) :
-             2);
+    {
+      // the transfers between different partitions below the anisotropic
+      // ones, see SolverSettingsExtruded::coarse_transfer
+      const bool repartitioned = level_triangulations[level] != level_triangulations[level - 1] &&
+                                 level_triangulations[level]->n_global_active_cells() ==
+                                   level_triangulations[level - 1]->n_global_active_cells();
+      if(level > top_p_level)
+        transfer_kinds[level] = 2;
+      else if(level > top_p_level - fe_hierarchy.max_level())
+        transfer_kinds[level] = !repartitioned ? 1 : (settings.coarse_transfer == "DealII" ? 0 : 2);
+      else
+        transfer_kinds[level] = 0;
+    }
     // without the constrained DoFs on the levels without the transfer of
     // deal.II below or above
     for(unsigned int level = min_level; level <= max_level; ++level)
@@ -2230,6 +2254,34 @@ public:
     };
   }
 
+  // Subtract the mean value on level 0, see make_zero_mean(), as a sum over
+  // the ranks with unknowns of this level only: a local sum if all are on one
+  // rank, nothing on ranks without unknowns
+  void
+  make_zero_mean_coarse(VectorType & vec) const
+  {
+    if(coarse_comm == MPI_COMM_NULL)
+      return;
+    const std::vector<unsigned int> & constrained_dofs =
+      mg_matrices[min_level].get_constrained_dofs();
+    for(const unsigned int index : constrained_dofs)
+      vec.local_element(index) = 0.;
+    double sum = 0;
+    for(unsigned int i = 0; i < vec.locally_owned_size(); ++i)
+      sum += vec.local_element(i);
+    if(coarse_comm_size > 1)
+    {
+      const int ierr = MPI_Allreduce(MPI_IN_PLACE, &sum, 1, MPI_DOUBLE, MPI_SUM, coarse_comm);
+      AssertThrowMPI(ierr);
+    }
+    const Number shift =
+      static_cast<Number>(sum / vec.size()) * factor_for_zero_mean_with_constraints_l0;
+    for(unsigned int i = 0; i < vec.locally_owned_size(); ++i)
+      vec.local_element(i) -= shift;
+    for(const unsigned int index : constrained_dofs)
+      vec.local_element(index) = 0.;
+  }
+
   // Run the levels from 'top_p_level' (the finest polynomial level on the
   // coarsest triangulation of the anisotropic transfers) downwards on every
   // stride-th rank, see SolverSettingsExtruded::coarse_min_dofs_per_rank:
@@ -2260,8 +2312,7 @@ public:
         return tria;
       return nullptr;
     };
-    const MPI_Comm       comm    = level_triangulations[max_level]->get_mpi_communicator();
-    const unsigned int   n_ranks = Utilities::MPI::n_mpi_processes(comm);
+    const MPI_Comm       comm = level_triangulations[max_level]->get_mpi_communicator();
     const NR::NodeLayout nodes(comm, settings.transfer_ranks_per_node);
 
     // estimated unknowns of the levels from 'top_p_level' downwards
@@ -2274,38 +2325,44 @@ public:
       n_dofs.push_back(level_triangulations[level]->n_global_active_cells() *
                        Utilities::fixed_power<dim>(static_cast<double>(degree)));
     }
-    const std::vector<unsigned int> strides = NR::compute_rank_strides(
-      n_dofs, n_ranks, nodes, settings.coarse_min_dofs_per_rank, settings.coarse_max_fan_in);
-    const unsigned int first =
-      std::find_if(strides.begin(), strides.end(), [](unsigned int s) { return s > 1; }) -
-      strides.begin();
-    if(first == strides.size())
+    const NR::RankReductionPlan plan = NR::plan_rank_reduction(settings.coarse_rank_policy,
+                                                               n_dofs,
+                                                               nodes,
+                                                               settings.coarse_min_dofs_per_rank,
+                                                               settings.coarse_max_fan_in,
+                                                               settings.coarse_min_ranks_per_node);
+    const unsigned int          first =
+      std::find_if(plan.owner_maps.begin(),
+                   plan.owner_maps.end(),
+                   [](const auto & map) { return static_cast<bool>(map); }) -
+      plan.owner_maps.begin();
+    if(first == plan.owner_maps.size())
       return;
 
-    // the chain of distinct (source, stride) pairs from the finest reduced
-    // level downwards
+    // the chain of distinct triangulations from the finest reduced level
+    // downwards: a new one for each new mesh or change of the owners
     std::vector<const Triangulation<dim> *>                chain;
     std::vector<std::shared_ptr<const Triangulation<dim>>> chain_sources;
-    std::vector<unsigned int>                              chain_strides;
+    std::vector<std::function<unsigned int(unsigned int)>> chain_maps;
     std::vector<unsigned int>                              chain_index(max_level + 1);
-    for(unsigned int k = first; k < strides.size(); ++k)
+    for(unsigned int k = first; k < plan.owner_maps.size(); ++k)
     {
       const unsigned int level  = top_p_level - k;
       const auto         source = source_of(level);
       AssertThrow(source != nullptr,
                   ExcMessage("Fewer ranks on the coarse levels need a "
                              "parallel::distributed::Triangulation for each level's mesh"));
-      if(chain.empty() || source.get() != chain.back() || strides[k] != chain_strides.back())
+      if(chain.empty() || source.get() != chain.back() || plan.owner_maps[k])
       {
         chain.push_back(source.get());
         chain_sources.push_back(source);
-        chain_strides.push_back(strides[k]);
+        chain_maps.push_back(plan.owner_maps[k]);
       }
       chain_index[level] = chain.size() - 1;
     }
     const unsigned int               finest     = top_p_level - first;
     const std::vector<NR::Partition> partitions = NR::compute_partitions<dim>(
-      *level_triangulations[finest + 1], chain, nodes, false, chain_strides);
+      *level_triangulations[finest + 1], chain, nodes, false, chain_maps);
     std::vector<std::shared_ptr<const Triangulation<dim>>> trias(chain.size());
     for(unsigned int i = 0; i < chain.size(); ++i)
       trias[i] = NR::create_triangulation<dim>(chain_sources[i], partitions[i], {}, false);
@@ -2332,9 +2389,10 @@ public:
     if(!is_test)
     {
       std::ostringstream out;
-      out << "Pressure MG levels on fewer ranks (min DoFs per rank "
-          << settings.coarse_min_dofs_per_rank << ", max fan-in " << settings.coarse_max_fan_in
-          << ", " << nodes.ranks_per_node() << " ranks per node):" << std::endl;
+      out << "Pressure MG levels on fewer ranks (policy " << settings.coarse_rank_policy
+          << ", min DoFs per rank " << settings.coarse_min_dofs_per_rank << ", max fan-in "
+          << settings.coarse_max_fan_in << ", " << nodes.ranks_per_node()
+          << " ranks per node):" << std::endl;
       for(int level = top_p_level; level >= 0; --level)
       {
         const unsigned int k        = top_p_level - level;
@@ -2351,9 +2409,9 @@ public:
         }
         const auto cells = Utilities::MPI::min_max_avg(static_cast<double>(n_cells), comm);
         out << "  level " << std::setw(2) << level << ": " << std::setw(11)
-            << static_cast<std::uint64_t>(n_dofs[k]) << " DoFs (est.), stride " << std::setw(4)
-            << strides[k] << ", active ranks " << std::setw(5) << n_active << " on "
-            << n_active_nodes << " nodes, cells per active rank avg "
+            << static_cast<std::uint64_t>(n_dofs[k]) << " DoFs (est.), planned ranks "
+            << std::setw(5) << plan.n_active_ranks[k] << ", active ranks " << std::setw(5)
+            << n_active << " on " << n_active_nodes << " nodes, cells per active rank avg "
             << cells.sum / std::max(1u, n_active) << " max " << cells.max << std::endl;
       }
       if(Utilities::MPI::this_mpi_process(comm) == 0)
@@ -2653,6 +2711,25 @@ public:
         factor_for_zero_mean_with_constraints_l0 =
           mg_matrices[level].m() /
           dealii::Utilities::MPI::sum(n_unconstrained_dofs, rhs[level].get_mpi_communicator());
+
+        // the ranks with unknowns on level 0, which compute the mean value
+        // in make_zero_mean_coarse(), without communication if only one
+        if(coarse_comm != MPI_COMM_NULL)
+          MPI_Comm_free(&coarse_comm);
+        const MPI_Comm comm = rhs[level].get_mpi_communicator();
+        int            ierr = MPI_Comm_split(comm,
+                                  rhs[level].locally_owned_size() > 0 ? 0 : MPI_UNDEFINED,
+                                  Utilities::MPI::this_mpi_process(comm),
+                                  &coarse_comm);
+        AssertThrowMPI(ierr);
+        coarse_comm_size =
+          coarse_comm != MPI_COMM_NULL ? Utilities::MPI::n_mpi_processes(coarse_comm) : 0;
+        const unsigned int n_ranks_with_dofs =
+          Utilities::MPI::sum<unsigned int>(rhs[level].locally_owned_size() > 0 ? 1 : 0, comm);
+        if(!is_test && Utilities::MPI::this_mpi_process(comm) == 0)
+          std::cout << "Pressure MG coarse level: mean value over " << n_ranks_with_dofs
+                    << " rank(s) with unknowns"
+                    << (n_ranks_with_dofs == 1 ? ", without communication" : "") << std::endl;
       }
     }
 
@@ -2784,6 +2861,8 @@ public:
 
   ~PoissonPreconditionerMG()
   {
+    if(coarse_comm != MPI_COMM_NULL)
+      MPI_Comm_free(&coarse_comm);
     if(not this->is_test)
     {
       // maximum over the processes of each entry, as the processes wait for
@@ -3067,13 +3146,9 @@ private:
   {
     if(level == min_level)
     {
-      make_zero_mean(factor_for_zero_mean_with_constraints_l0,
-                     mg_matrices[min_level].get_constrained_dofs(),
-                     rhs[min_level]);
+      make_zero_mean_coarse(rhs[min_level]);
       mg_smoother[min_level].vmult(solution_update[min_level], rhs[min_level]);
-      make_zero_mean(factor_for_zero_mean_with_constraints_l0,
-                     mg_matrices[min_level].get_constrained_dofs(),
-                     solution_update[min_level]);
+      make_zero_mean_coarse(solution_update[min_level]);
       return;
     }
 
@@ -3229,13 +3304,9 @@ private:
     }
 
     // coarse solver, taking into account zero mean
-    make_zero_mean(factor_for_zero_mean_with_constraints_l0,
-                   mg_matrices[min_level].get_constrained_dofs(),
-                   rhs[min_level]);
+    make_zero_mean_coarse(rhs[min_level]);
     mg_smoother[min_level].vmult(solution_update[min_level], rhs[min_level]);
-    make_zero_mean(factor_for_zero_mean_with_constraints_l0,
-                   mg_matrices[min_level].get_constrained_dofs(),
-                   solution_update[min_level]);
+    make_zero_mean_coarse(solution_update[min_level]);
     timings[min_level][1] += time.wall_time();
     mark(min_level, "coarse solver");
     time.restart();
@@ -3478,6 +3549,9 @@ private:
   dealii::MGLevelObject<SmootherType> mg_smoother;
   SmootherTypeDG                      mg_smoother_dg;
   Number                              factor_for_zero_mean_with_constraints_l0;
+  // the ranks with unknowns on level 0, see make_zero_mean_coarse()
+  MPI_Comm     coarse_comm      = MPI_COMM_NULL;
+  unsigned int coarse_comm_size = 0;
 
   dealii::MGLevelObject<std::unique_ptr<dealii::MGTwoLevelTransferBase<dim, VectorType>>>
     mg_transfers;

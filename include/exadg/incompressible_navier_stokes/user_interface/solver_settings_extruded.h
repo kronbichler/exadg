@@ -265,6 +265,22 @@ struct SolverSettingsExtruded
   // maximum growth factor of the stride from one level to the next coarser
   // one, i.e., the number of ranks whose data a leader receives
   unsigned int coarse_max_fan_in = 8;
+  // which ranks remain on the coarse levels, see
+  // GridUtilities::NestedRepartitioning::plan_rank_reduction(): Spread (every
+  // stride-th rank, all nodes as long as possible), Compact (the lowest
+  // ranks), NodeFirst (fewer ranks per node down to coarse_min_ranks_per_node,
+  // then removing the high nodes)
+  std::string coarse_rank_policy = "Spread";
+  // NodeFirst: ranks per node before nodes are removed, 0 = ranks per node
+  // divided by coarse_max_fan_in
+  unsigned int coarse_min_ranks_per_node = 0;
+  // transfers between levels with different partitions below the anisotropic
+  // transfers: DealII (deal.II MGTwoLevelTransfer), NestedP (the
+  // shared-memory nested transfer for the polynomial steps; the geometric
+  // steps of the coarse levels always use deal.II, as the nested transfer
+  // locates the coarse cells with a linear mapping, which does not match the
+  // children of cells refined along a curved manifold)
+  std::string coarse_transfer = "NestedP";
 
   void
   add_parameters(dealii::ParameterHandler & prm,
@@ -449,6 +465,20 @@ struct SolverSettingsExtruded
                         "Maximum number of ranks merged into one from a level to the next "
                         "coarser one",
                         dealii::Patterns::Integer(2));
+      prm.add_parameter("CoarseRankPolicy",
+                        coarse_rank_policy,
+                        "Which ranks remain on the coarse levels",
+                        dealii::Patterns::Selection("Spread|Compact|NodeFirst"));
+      prm.add_parameter("CoarseMinRanksPerNode",
+                        coarse_min_ranks_per_node,
+                        "NodeFirst: ranks per node before nodes are removed, 0 = ranks per node "
+                        "divided by CoarseMaxFanIn",
+                        dealii::Patterns::Integer(0));
+      prm.add_parameter("CoarseTransfer",
+                        coarse_transfer,
+                        "Transfer between levels with different partitions below the "
+                        "anisotropic transfers",
+                        dealii::Patterns::Selection("DealII|NestedP"));
     }
     prm.leave_subsection();
   }
@@ -512,6 +542,9 @@ struct SolverSettingsExtruded
     line("Coarse partitioning:", coarse_partitioning);
     line("Coarse min DoFs per rank / max fan-in:",
          str(coarse_min_dofs_per_rank) + " / " + str(coarse_max_fan_in));
+    line("Coarse rank policy / min ranks per node:",
+         coarse_rank_policy + " / " + str(coarse_min_ranks_per_node));
+    line("Coarse transfer:", coarse_transfer);
   }
 };
 
